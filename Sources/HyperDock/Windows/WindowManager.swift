@@ -14,7 +14,7 @@ protocol BubbleKeyboardHandling: AnyObject {
     func handleKey(_ key: BubbleKey) -> Bool
 }
 
-enum BubbleKey: Sendable {
+nonisolated enum BubbleKey: Sendable {
     case left, right, up, down
     case confirm
     case dismiss
@@ -26,18 +26,20 @@ enum BubbleKey: Sendable {
 ///
 /// Driven by a `CGEventTap`, which carries one hard rule: **the callback must never
 /// block.** It runs on the event delivery path, and the WindowServer disables any tap
-/// that overruns — measured here, the budget is exactly 1.000 s. So the callback only
-/// reads state it already has, decides whether to swallow the event, and hands real work
-/// to an async task. It never makes an Accessibility call: that is a synchronous MIG RPC
-/// into another process, and it is what crashed HyperDock 1.8.
+/// that overruns — measured here, the budget is exactly 1.000 s. It never makes an
+/// Accessibility call: that is a synchronous MIG RPC into another process, and it is what
+/// crashed HyperDock 1.8.
 ///
-/// The tap is attached to the main run loop, so the callback already runs on the main
-/// actor and the small amount of state it touches needs no further synchronisation.
+/// **The tap runs on its own thread**, not on the main run loop, where the rule above
+/// really meant "the main thread must never be busy". `WindowTapPolicy` decides there from
+/// a snapshot this type publishes; what it decides arrives here as a `WindowTapAction`,
+/// after the event has already been answered. So nothing below may assume it can still
+/// affect whether an event is swallowed.
 @MainActor
 final class WindowManager {
     /// Every event the tap must receive. Kept as one contract so UI-supported inputs
     /// cannot be added to dispatch while silently omitted from registration.
-    static let eventMask: CGEventMask =
+    nonisolated static let eventMask: CGEventMask =
         (1 << CGEventType.leftMouseDown.rawValue) |
         (1 << CGEventType.leftMouseDragged.rawValue) |
         (1 << CGEventType.leftMouseUp.rawValue) |
@@ -46,16 +48,19 @@ final class WindowManager {
         (1 << CGEventType.keyDown.rawValue) |
         (1 << CGEventType.scrollWheel.rawValue)
 
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let tapState = WindowTapState()
+    private lazy var tap = WindowTap(state: tapState) { [weak self] action in
+        self?.perform(action)
+    }
     private let overlay = SnapOverlay()
 
     /// What the pointer is currently doing to a window.
     private enum Gesture {
         case none
         /// Waiting for the asynchronous hit test that identifies the grabbed window.
-        case resolving(origin: CGPoint, mode: Mode)
-        case active(window: AXCore.HitWindow, origin: CGPoint, startFrame: CGRect, mode: Mode)
+        case resolving(origin: CGPoint, mode: WindowDragMode)
+        case active(window: AXCore.HitWindow, origin: CGPoint, startFrame: CGRect,
+                    mode: WindowDragMode)
         /// The mouse-down was swallowed but there turned out to be no window to drag.
         ///
         /// The rest of the press still has to be swallowed. The application underneath
@@ -64,8 +69,6 @@ final class WindowManager {
         case consumed
     }
 
-    private enum Mode { case move, resize }
-
     private var gesture: Gesture = .none {
         didSet { restartWatchdog() }
     }
@@ -73,7 +76,8 @@ final class WindowManager {
     /// Identifies one press, so a hit test that outlives its gesture cannot act on the
     /// next one. Without it, a press released before its hit test returned and followed by
     /// a second press had the *first* window attached to the second drag — and a failed
-    /// first lookup ended the second gesture outright.
+    /// first lookup ended the second gesture outright. Issued by the tap, which is the
+    /// only place a press begins.
     private var gestureSerial: UInt = 0
     private var currentZone: SnapZone?
     private var zoneEnteredAt: Date?
@@ -81,9 +85,8 @@ final class WindowManager {
     /// Clears a gesture that never saw its mouse-up.
     ///
     /// Several paths can lose the release — the tap being disabled mid-drag, a modal grab
-    /// taking over, a fast user switch. A gesture stuck in `.resolving` or `.active`
-    /// swallows every subsequent click, which would leave the machine feeling broken, so
-    /// it is bounded by a timer rather than trusted.
+    /// taking over, a fast user switch. The tap bounds its own half without this actor's
+    /// help (`WindowTapPolicy.hasExpired`); this clears the overlay and the writer.
     private var watchdog: Task<Void, Never>?
 
     /// Serialises the Accessibility writes a drag produces.
@@ -99,194 +102,214 @@ final class WindowManager {
     private var pendingAnchor: ResizeAnchor?
     private var frameWriter: Task<Void, Never>?
 
-    /// Set while a preview bubble is open. Keys are only consumed while this is non-nil
-    /// and accepting, so the user's real application keeps its arrow keys the rest of
-    /// the time.
+    /// Receives the keys the tap took on the bubble's behalf.
     weak var keyboardTarget: (any BubbleKeyboardHandling)?
 
-    /// Called when a Dock icon is clicked with a bound modifier combination. Supplied by
-    /// the coordinator that knows about Dock geometry, keeping this type free of it.
-    var dockClickHandler: ((CGPoint, ModifierCombo, DockMouseButton) -> Bool)?
+    /// Called when a Dock icon is clicked — with the bound action, or nil when the click
+    /// was left to the Dock. Supplied by the coordinator that knows about the bubble.
+    var dockClickHandler: ((_ bound: (action: DockAction, bundleURL: URL)?) -> Void)?
 
-    /// Consulted for scrolls landing on the preview bubble, before the title-bar feature
-    /// gets a look. Arguments: location, vertical delta, horizontal delta, and whether
-    /// the event is momentum coasting rather than fingers. Returns true when the bubble
-    /// dealt with it.
-    var bubbleScrollHandler: ((CGPoint, Int64, Int64, Bool) -> Bool)?
+    /// Called for scrolls landing on the preview bubble, with the location and the
+    /// vertical and horizontal deltas.
+    var bubbleScrollHandler: ((CGPoint, Int64, Int64) -> Void)?
+
+    /// Describes what is on screen for the tap to hit-test against. One producer rather
+    /// than a setter per field, so the health check can re-assert all of it and a missed
+    /// `publishInterface()` costs a fraction of a second instead of lasting.
+    var interfaceProvider: (() -> WindowTapInterface)? {
+        didSet { publishInterface() }
+    }
+
+    /// Told when the tap starts or stops being there, including when the health check is
+    /// what changed it.
+    var availabilityHandler: ((Bool) -> Void)?
+    private var reportedAvailability: Bool?
+
+    /// Drives `ensureAlive()`, which is the only thing that can notice a tap the system
+    /// has killed outright.
+    private var healthTimer: Timer?
+
+    /// True while the current outage has already been reported. The retry runs four times
+    /// a second, and unconditional logging would trade a dead tap for a log flood.
+    private var loggedOutage = false
+    private var isObservingPreferences = false
 
     // MARK: - Lifecycle
 
     @discardableResult
     func start() -> Bool {
-        if tap != nil { return true }
-        guard Permissions.shared.hasAccessibility else { return false }
-
-        // .cgSessionEventTap, not .cghidEventTap: the HID location requires root and
-        // CGEvent.tapCreate simply returns nil without it.
-        guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: Self.eventMask,
-            callback: { _, type, event, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let manager = Unmanaged<WindowManager>.fromOpaque(refcon).takeUnretainedValue()
-
-                // Read the scalars here. `CGEvent` is not Sendable so it must not cross
-                // into the actor-isolated call — and pulling only what is needed also
-                // keeps the callback down to a few field reads, which is the point.
-                let location = event.location
-                let flags = event.flags
-                let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-                let button = event.getIntegerValueField(.mouseEventButtonNumber)
-                let scrollY = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
-                let scrollX = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
-                // A trackpad reports continuous pixel deltas and leaves the line delta at
-                // zero until a movement adds up to a whole notch. Reading only the line
-                // axis therefore drops gentle two-finger flicks entirely.
-                let scrollPointY = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
-                let scrollPointX = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
-                // Nonzero while the trackpad is coasting after the fingers have lifted.
-                // Momentum events keep arriving for up to a second, which outlives any
-                // reasonable throttle — a gesture handler that cannot see this field
-                // re-fires on the tail of the very flick it already acted on.
-                let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
-
-                let swallow = MainActor.assumeIsolated {
-                    manager.handle(type: type, location: location, flags: flags,
-                                   keyCode: keyCode, buttonNumber: button,
-                                   scrollX: scrollX, scrollY: scrollY,
-                                   scrollPointY: scrollPointY, scrollPointX: scrollPointX,
-                                   scrollMomentum: momentum)
-                }
-                return swallow ? nil : Unmanaged.passUnretained(event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            Log.windows.error("could not create the event tap; Accessibility may have been revoked")
-            return false
+        // First, ahead of anything that can fail: the timer is what turns a failed install
+        // into "try again shortly", so it must not depend on the install succeeding.
+        startHealthChecks()
+        if !isObservingPreferences {
+            isObservingPreferences = true
+            observePreferences()
         }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-
-        tap = port
-        runLoopSource = source
-        return true
+        ensureAlive()
+        return tap.exists
     }
 
     func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        }
-        tap = nil
-        runLoopSource = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        tap.uninstall()
+        loggedOutage = false
+        reportedAvailability = nil
         scrollResolutionTask?.cancel()
         scrollResolutionTask = nil
-        scrollingOverTitleBar = false
         endGesture()
+        tapState.clearInput()
     }
 
-    // MARK: - Tap callback
+    /// Re-enables a disabled tap, and rebuilds one that will not come back.
+    ///
+    /// A timeout announces itself and the callback handles it. Revoking Accessibility
+    /// kills the port with no event at all, and one that was re-granted between two
+    /// permission polls used to leave the tap dead until relaunch.
+    private func ensureAlive() {
+        tapState.publish(preferences: .current())
+        publishInterface()
 
-    /// Decides whether to swallow an event. Must stay cheap: anything that could block
-    /// belongs in a `Task`. Returns true to consume the event.
-    private func handle(type: CGEventType,
-                        location: CGPoint,
-                        flags: CGEventFlags,
-                        keyCode: Int64,
-                        buttonNumber: Int64,
-                        scrollX: Int64 = 0,
-                        scrollY: Int64 = 0,
-                        scrollPointY: Int64 = 0,
-                        scrollPointX: Int64 = 0,
-                        scrollMomentum: Int64 = 0) -> Bool {
-        // The system disables a tap that overran its budget, and during secure input.
-        // Re-enable rather than silently going deaf — and drop any in-flight gesture,
-        // because its mouse-up was almost certainly among the events we missed.
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+        guard tap.exists else {
+            install()
+            return
+        }
+        guard !tap.isEnabled else {
+            loggedOutage = false
+            reportAvailability(true)
+            return
+        }
+
+        logOutage("event tap was found disabled; re-enabling")
+        // The release of any drag in flight was almost certainly among the events missed.
+        tapState.clearInput()
+        endGesture()
+        tap.reenable()
+        guard !tap.isEnabled else {
+            reportAvailability(true)
+            return
+        }
+        tap.uninstall()
+        install()
+    }
+
+    private func install() {
+        // Live, not `Permissions.hasAccessibility`: that is refreshed every 15 s, and
+        // checked up front because a nil from tapCreate does not say why.
+        guard AXCore.isTrusted else {
+            logOutage("no event tap: Accessibility is not granted")
+            reportAvailability(false)
+            return
+        }
+        guard tap.install(mask: Self.eventMask) else {
+            logOutage("could not create the event tap; Accessibility may have been revoked")
+            reportAvailability(false)
+            return
+        }
+        reportAvailability(true)
+    }
+
+    private func logOutage(_ reason: String) {
+        guard !loggedOutage else { return }
+        loggedOutage = true
+        Log.windows.error("\(reason, privacy: .public)")
+    }
+
+    private func reportAvailability(_ available: Bool) {
+        guard reportedAvailability != available else { return }
+        reportedAvailability = available
+        availabilityHandler?(available)
+    }
+
+    private func startHealthChecks() {
+        guard healthTimer == nil else { return }
+        // `.common`: a timer in `.default` alone stops while a menu is tracking or an
+        // alert is up. The interval is the length of the outage it can leave unnoticed.
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.ensureAlive() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        healthTimer = timer
+    }
+
+    // MARK: - Publishing to the tap
+
+    /// Republishes as soon as a setting changes. Observation rather than a hook in every
+    /// setter, so a setting added to `WindowTapPreferences.current()` is covered by being
+    /// read there. Writes from outside the process are caught by the health check.
+    private func observePreferences() {
+        withObservationTracking {
+            tapState.publish(preferences: .current())
+        } onChange: { [weak self] in
+            // Fires before the value changes, hence the hop before reading again.
+            Task { @MainActor in self?.observePreferences() }
+        }
+    }
+
+    func publishInterface() {
+        tapState.publish(interface: interfaceProvider?() ?? WindowTapInterface())
+    }
+
+    // MARK: - Tap actions
+
+    /// Carries out what the tap decided. The event itself is long gone.
+    private func perform(_ action: WindowTapAction) {
+        // Queued before `stop()` or a teardown: there is nothing left to act for.
+        guard tap.exists else { return }
+
+        switch action {
+        case .openSettings:
+            SettingsWindowController.shared.show(selecting: .general)
+
+        case .bubbleKey(let key):
+            if let target = keyboardTarget, target.isAcceptingKeys { _ = target.handleKey(key) }
+
+        case .bubbleScroll(let location, let deltaX, let deltaY):
+            bubbleScrollHandler?(location, deltaY, deltaX)
+
+        case .tileFrontmostWindows:
+            guard let front = NSWorkspace.shared.frontmostApplication else { return }
+            WindowActions.tileWindows(of: front)
+
+        case .keyboardSnap(let zone):
+            Task { await snapFrontmostWindow(to: zone) }
+
+        case .dockItemClicked:
+            dockClickHandler?(nil)
+
+        case .dockShortcut(let action, let bundleURL):
+            dockClickHandler?((action, bundleURL))
+
+        case .beginGesture(let serial, let mode, let origin):
+            // Whatever an earlier press left behind — its release was lost, or this one
+            // would not have been taken as new.
             endGesture()
-            return false
-        }
+            gestureSerial = serial
+            gesture = .resolving(origin: origin, mode: mode)
+            resolveWindow(at: origin, mode: mode, serial: serial)
 
-        // The settings shortcut comes before the off switch. Advanced ▸ "Turn HyperDock
-        // off" promises that this shortcut always works, and with the menu-bar icon
-        // hidden it is the only way back to the switch that turns HyperDock on again.
-        if type == .keyDown, Self.isSettingsHotKey(keyCode: keyCode, flags: flags) {
-            openSettings()
-            return true
-        }
+        case .drag(let serial, let location):
+            guard serial == gestureSerial,
+                  case .active(let window, let origin, let startFrame, let mode) = gesture
+            else { return }
+            applyDrag(window: window, origin: origin, startFrame: startFrame,
+                      mode: mode, current: location)
 
-        let preferences = Preferences.shared
-        guard !preferences.disabled else { return false }
+        case .release(let serial, let location):
+            guard serial == gestureSerial else { return }
+            finishGesture(at: location)
 
-        // While Mission Control is up, every event belongs to it. Intercepting anything —
-        // a click that happens to fall where a Dock tile normally sits, a scroll over
-        // where a title bar used to be — breaks selection inside Mission Control, and the
-        // positions these checks are based on are meaningless while it is presented.
-        if MissionControlDetector.isActive {
+        case .abandonGesture(let serial):
+            guard serial == gestureSerial else { return }
             endGesture()
-            return false
-        }
 
-        switch type {
-        case .keyDown:
-            return handleKey(flags: flags, keyCode: keyCode)
+        case .resolveTitleBarScroll(let location, let deltaX, let deltaY):
+            resolveTitleBarScroll(at: location, deltaX: deltaX, deltaY: deltaY)
 
-        case .rightMouseDown, .otherMouseDown:
-            guard let button = DockMouseButton(eventType: type, buttonNumber: buttonNumber) else {
-                return false
-            }
-            return dockClickHandler?(location, ModifierCombo(eventFlags: flags), button) ?? false
-
-        case .leftMouseDown:
-            if dockClickHandler?(location, ModifierCombo(eventFlags: flags), .left) == true {
-                return true
-            }
-            guard let mode = dragMode(for: flags, preferences: preferences) else { return false }
-            // Only the location is recorded here; identifying the window under it needs
-            // Accessibility, which must not run on this thread.
-            gestureSerial &+= 1
-            gesture = .resolving(origin: location, mode: mode)
-            resolveWindow(at: location, mode: mode, serial: gestureSerial)
-            return true
-
-        case .leftMouseDragged:
-            switch gesture {
-            case .none:
-                return false
-            case .resolving, .consumed:
-                // Swallow while the hit test is in flight, so the application underneath
-                // does not begin its own drag beneath ours — and after a hit test that
-                // found nothing, because the press it would belong to was never delivered.
-                return true
-            case .active(let window, let origin, let startFrame, let mode):
-                applyDrag(window: window, origin: origin, startFrame: startFrame,
-                          mode: mode, current: location)
-                return true
-            }
-
-        case .leftMouseUp:
-            if case .none = gesture { return false }
-            finishGesture()
-            return true
-
-        case .scrollWheel:
-            // The bubble is asked first. A scroll over it belongs to the bubble whether or
-            // not it acts on it — letting it fall through would scroll whatever window
-            // happens to lie underneath, which is never what the pointer is aimed at.
-            let vertical = scrollY != 0 ? scrollY : scrollPointY
-            let horizontal = scrollX != 0 ? scrollX : scrollPointX
-            if bubbleScrollHandler?(location, vertical, horizontal, scrollMomentum != 0) == true {
-                return true
-            }
-            return handleScroll(at: location, deltaX: scrollX, deltaY: scrollY)
-
-        default:
-            return false
+        case .tapInterrupted:
+            // Only what began before the interruption. A press taken since has its own
+            // action queued behind this one, and a serial this has not seen.
+            endGesture()
         }
     }
 
@@ -294,7 +317,7 @@ final class WindowManager {
 
     /// Whether some press can start a move drag at all — the gesture edge snapping rides on.
     ///
-    /// Mirrors `dragMode(for:preferences:)`: resize is matched first, so a move combination
+    /// Mirrors `WindowTapPolicy.dragMode`: resize is matched first, so a move combination
     /// equal to an enabled resize combination can never be reached.
     static func isMoveDragReachable(moveEnabled: Bool,
                                     moveModifiers: ModifierCombo,
@@ -304,22 +327,7 @@ final class WindowManager {
         return !(resizeEnabled && resizeModifiers == moveModifiers)
     }
 
-    private func dragMode(for flags: CGEventFlags, preferences: Preferences) -> Mode? {
-        let pressed = ModifierCombo(eventFlags: flags)
-        // Resize is checked first: its combination is usually a superset of move's, so
-        // testing move first would always win and resize would be unreachable.
-        if preferences.resizeWindowsEnabled, !preferences.resizeWindowsModifiers.isEmpty,
-           pressed == preferences.resizeWindowsModifiers {
-            return .resize
-        }
-        if preferences.moveWindowsEnabled, !preferences.moveWindowsModifiers.isEmpty,
-           pressed == preferences.moveWindowsModifiers {
-            return .move
-        }
-        return nil
-    }
-
-    private func resolveWindow(at origin: CGPoint, mode: Mode, serial: UInt) {
+    private func resolveWindow(at origin: CGPoint, mode: WindowDragMode, serial: UInt) {
         Task { [weak self] in
             let hit = await AXCore.shared.window(at: origin)
             await MainActor.run {
@@ -329,10 +337,12 @@ final class WindowManager {
                 guard serial == self.gestureSerial, case .resolving = self.gesture else { return }
                 guard let hit else {
                     self.gesture = .consumed
+                    self.tapState.setGesturePhase(.consumed, serial: serial)
                     return
                 }
                 self.gesture = .active(window: hit, origin: origin,
                                        startFrame: hit.frame, mode: mode)
+                self.tapState.setGesturePhase(.active, serial: serial)
             }
         }
     }
@@ -340,7 +350,7 @@ final class WindowManager {
     private func applyDrag(window: AXCore.HitWindow,
                            origin: CGPoint,
                            startFrame: CGRect,
-                           mode: Mode,
+                           mode: WindowDragMode,
                            current: CGPoint) {
         let dx = current.x - origin.x
         let dy = current.y - origin.y
@@ -529,7 +539,7 @@ final class WindowManager {
         overlay.hide()
     }
 
-    private func finishGesture() {
+    private func finishGesture(at location: CGPoint) {
         let snapping: (AXCore.HitWindow, SnapZone)?
         if case .active(let window, _, _, .move) = gesture,
            overlay.isVisible, let zone = currentZone {
@@ -541,16 +551,18 @@ final class WindowManager {
         endGesture()
 
         guard let (window, zone) = snapping else { return }
-        // NSEvent.mouseLocation is already in AppKit's bottom-left space, so it must not
-        // be run through the Accessibility conversion — doing so mirrors an already
-        // correct value and lands the window on the wrong display.
-        guard let screen = ScreenGeometry.screen(containing: NSEvent.mouseLocation) else { return }
+        // Where the button came up, not `NSEvent.mouseLocation`: this runs some time after
+        // the release, and the pointer may have crossed to another display since.
+        guard let screen = ScreenGeometry.screen(
+            containing: ScreenGeometry.appKitPoint(fromAccessibility: location)) else { return }
         let target = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen))
         Task { await AXCore.shared.setFrame(target, window: window.id, pid: window.pid) }
     }
 
     /// The single teardown path, so no field is ever left behind.
     private func endGesture() {
+        // By serial, so a press the tap has taken since is left alone.
+        tapState.endGesture(serial: gestureSerial)
         gesture = .none
         pendingFrame = nil
         pendingTarget = nil
@@ -578,7 +590,9 @@ final class WindowManager {
                 try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled else { return }
                 guard let self, !self.isIdle else { return }
-                if CGEventSource.buttonState(.combinedSessionState, button: .left) {
+                // Not `.combinedSessionState` alone: it never learns of a press the tap
+                // swallowed, so asking it cut every drag off at ten seconds after all.
+                if WindowTap.isLeftButtonDown {
                     continue
                 }
                 Log.windows.error("gesture watchdog fired; releasing a stuck drag")
@@ -595,64 +609,7 @@ final class WindowManager {
 
     // MARK: - Keyboard
 
-    /// Returns true when the key was consumed.
-    private func handleKey(flags: CGEventFlags, keyCode: Int64) -> Bool {
-        // The settings shortcut has already been handled by `handle`, ahead of the
-        // disabled check.
-        //
-        // Bubble navigation first, and only while a bubble is genuinely open. The target
-        // is a weak reference, so a torn-down bubble releases these keys automatically.
-        if let target = keyboardTarget, target.isAcceptingKeys,
-           let key = Self.bubbleKey(keyCode: keyCode, flags: flags),
-           target.handleKey(key) {
-            return true
-        }
-
-        let preferences = Preferences.shared
-        guard preferences.keyboardSnapEnabled, !preferences.keyboardSnapModifiers.isEmpty else {
-            return false
-        }
-
-        // Arrow keys and the numeric keypad both carry maskNumericPad, and arrows also
-        // carry maskSecondaryFn on built-in keyboards. Comparing raw flags for equality
-        // therefore never matches the configured combo — these bits have to be ignored.
-        let pressed = ModifierCombo(eventFlags: flags)
-        guard pressed == preferences.keyboardSnapModifiers else { return false }
-
-        // G for grid: halves and quarters run out at three windows, and this is the same
-        // gesture family, so it belongs on the same modifiers.
-        if keyCode == 5 {
-            Task { @MainActor in
-                guard let front = NSWorkspace.shared.frontmostApplication else { return }
-                WindowActions.tileWindows(of: front)
-            }
-            return true
-        }
-
-        guard let zone = SnapZone.zone(forKeyCode: keyCode) else { return false }
-        Task { await snapFrontmostWindow(to: zone) }
-        return true
-    }
-
-    private func openSettings() {
-        // Off the delivery path: building the settings window the first time means
-        // instantiating a SwiftUI hierarchy, and the tap has a one-second budget for the
-        // whole callback.
-        Task { @MainActor in
-            SettingsWindowController.shared.show(selecting: .general)
-        }
-    }
-
-    /// The one shortcut that works with no bubble open and HyperDock in the background.
-    private static func isSettingsHotKey(keyCode: Int64, flags: CGEventFlags) -> Bool {
-        let preferences = Preferences.shared
-        guard preferences.settingsHotKeyEnabled,
-              !preferences.settingsHotKeyModifiers.isEmpty,
-              keyCode == 4 /* h */ else { return false }
-        return ModifierCombo(eventFlags: flags) == preferences.settingsHotKeyModifiers
-    }
-
-    static func bubbleKey(keyCode: Int64, flags: CGEventFlags) -> BubbleKey? {
+    nonisolated static func bubbleKey(keyCode: Int64, flags: CGEventFlags) -> BubbleKey? {
         let combo = ModifierCombo(eventFlags: flags)
         switch keyCode {
         case 123 where combo.isEmpty: return .left
@@ -673,9 +630,6 @@ final class WindowManager {
 
     // MARK: - Title-bar scrolling
 
-    /// Throttles scroll handling: a trackpad emits a burst of events per gesture and
-    /// each one would otherwise fire a separate snap or Space change.
-    private var lastScroll: Date = .distantPast
     private var scrollResolutionTask: Task<Void, Never>?
 
     /// Scrolling on a window's title bar snaps it (vertical) or moves it between Spaces
@@ -683,34 +637,18 @@ final class WindowManager {
     ///
     /// Only the title bar, so scrolling inside a document is untouched: the strip is
     /// resolved from the window's own frame, and the event is passed straight through
-    /// whenever the pointer is anywhere else.
-    private func handleScroll(at location: CGPoint, deltaX: Int64, deltaY: Int64) -> Bool {
-        guard Preferences.shared.scrollTitlebarEnabled else { return false }
-        guard abs(deltaX) + abs(deltaY) > 0 else { return false }
-        guard Date().timeIntervalSince(lastScroll) > 0.4 else {
-            // Swallow the tail of a gesture already acted on, or the window would snap
-            // repeatedly from one flick.
-            return scrollingOverTitleBar
-        }
-
-        // The first event starts an AX hit test. A trackpad can deliver several more
-        // before it finishes; they must not each launch a second snap operation.
-        guard scrollResolutionTask == nil else { return scrollingOverTitleBar }
-
-        // A new gesture starts with no answer yet. The flag still held the previous
-        // gesture's — true after any title-bar scroll — so the first event of the next
-        // scroll anywhere, a document included, was swallowed on the strength of a title
-        // bar the pointer had long since left.
-        scrollingOverTitleBar = false
-
-        // Resolving the window needs Accessibility, which must not run here. Kick it to
-        // a task and let this event through; the *next* event in the gesture is caught by
-        // the throttle above once `scrollingOverTitleBar` is known.
+    /// whenever the pointer is anywhere else. The tap has already throttled the burst and
+    /// let this event go; what is decided here governs the next one.
+    private func resolveTitleBarScroll(at location: CGPoint, deltaX: Int64, deltaY: Int64) {
+        guard scrollResolutionTask == nil else { return }
         scrollResolutionTask = Task { [weak self] in
-            defer { self?.scrollResolutionTask = nil }
+            defer {
+                self?.scrollResolutionTask = nil
+                self?.tapState.finishTitleBarResolution()
+            }
             guard let hit = await AXCore.shared.window(at: location) else {
                 guard !Task.isCancelled else { return }
-                self?.scrollingOverTitleBar = false
+                self?.tapState.noteTitleBar(isOver: false)
                 return
             }
             guard !Task.isCancelled else { return }
@@ -719,17 +657,14 @@ final class WindowManager {
             let titleBar = CGRect(x: hit.frame.minX, y: hit.frame.minY,
                                   width: hit.frame.width, height: 28)
             guard titleBar.contains(location) else {
-                self?.scrollingOverTitleBar = false
+                self?.tapState.noteTitleBar(isOver: false)
                 return
             }
-            self?.scrollingOverTitleBar = true
-            self?.lastScroll = Date()
+            self?.tapState.noteTitleBar(isOver: true,
+                                        actedAt: ProcessInfo.processInfo.systemUptime)
             await self?.applyScroll(to: hit, deltaX: deltaX, deltaY: deltaY)
         }
-        return scrollingOverTitleBar
     }
-
-    private var scrollingOverTitleBar = false
 
     /// Scrolling a title bar snaps the window.
     ///
@@ -858,7 +793,7 @@ final class WindowManager {
     }
 }
 
-extension ModifierCombo {
+nonisolated extension ModifierCombo {
     /// Builds a combination from a tap event's flags.
     ///
     /// Deliberately ignores caps-lock, the numeric-keypad bit and the secondary-fn bit:

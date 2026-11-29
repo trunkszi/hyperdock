@@ -35,9 +35,31 @@ final class DockWatcher: BubbleKeyboardHandling {
 
     /// The most recent Dock tile geometry, kept so the event tap can hit-test a click
     /// without making an Accessibility call on the event delivery path.
-    private var tileSnapshot: [AXCore.DockTile] = []
+    private var tileSnapshot: [AXCore.DockTile] = [] {
+        didSet {
+            guard tileSnapshot != oldValue else { return }
+            rebuildDockTargets()
+        }
+    }
 
-    private var dockStrip: CGRect = .zero
+    /// `tileSnapshot` reduced to what a click can act on, for the event tap.
+    private var dockTargets: [WindowTapInterface.DockTarget] = []
+
+    /// Bundle identifiers of running applications by URL. Kept because the Dock's tiles
+    /// are re-read up to twenty times a second under the pointer while the set of running
+    /// applications hardly ever changes.
+    private var bundleIdentifiers: [URL: String?] = [:]
+    private var bundleIdentifiersAreStale = true
+    /// Tiles the table could not answer for even when fresh, so one such icon does not
+    /// have it rebuilt on every frame of the Dock's animation.
+    private var unresolvedTiles: Set<URL> = []
+
+    private var dockStrip: CGRect = .zero {
+        didSet {
+            guard dockStrip != oldValue else { return }
+            windowManager.publishInterface()
+        }
+    }
     /// The display `dockStrip` was computed for, so a pointer arriving on a different
     /// screen can force a refresh instead of hit-testing against another monitor's Dock.
     private var dockScreen: NSScreen?
@@ -149,21 +171,36 @@ final class DockWatcher: BubbleKeyboardHandling {
         let terminationObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil, queue: .main
-        ) { notification in
+        ) { [weak self] notification in
+            // A click on the icon of an application that has gone is the Dock's, to launch
+            // it again; until the tiles are next read they still say it is running.
+            Task { @MainActor in self?.runningApplicationsChanged() }
             guard let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
                     as? NSRunningApplication else { return }
             AXCore.shared.forget(pid: application.processIdentifier)
         }
         observers.insert(terminationObserver, center: workspaceCenter)
 
-        windowManager.keyboardTarget = self
-        windowManager.dockClickHandler = { [weak self] location, modifiers, button in
-            self?.handleDockClick(at: location, modifiers: modifiers, button: button) ?? false
+        let launchObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.runningApplicationsChanged() }
         }
+        observers.insert(launchObserver, center: workspaceCenter)
 
-        windowManager.bubbleScrollHandler = { [weak self] location, deltaY, deltaX, momentum in
-            self?.handleBubbleScroll(at: location, deltaY: deltaY, deltaX: deltaX,
-                                     isMomentum: momentum) ?? false
+        windowManager.keyboardTarget = self
+        windowManager.dockClickHandler = { [weak self] bound in
+            self?.handleDockClick(bound)
+        }
+        windowManager.bubbleScrollHandler = { [weak self] location, deltaY, deltaX in
+            self?.handleBubbleScroll(at: location, deltaY: deltaY, deltaX: deltaX)
+        }
+        windowManager.interfaceProvider = { [weak self] in
+            self?.tapInterface ?? WindowTapInterface()
+        }
+        panelController.onPresentationChange = { [weak self] in
+            self?.windowManager.publishInterface()
         }
 
         Task { await refreshDockGeometry() }
@@ -179,6 +216,9 @@ final class DockWatcher: BubbleKeyboardHandling {
         windowManager.keyboardTarget = nil
         windowManager.dockClickHandler = nil
         windowManager.bubbleScrollHandler = nil
+        // Before the bubble closes: it fades, and the tap must stop taking keys for it now.
+        windowManager.interfaceProvider = nil
+        panelController.onPresentationChange = nil
         closeBubble()
     }
 
@@ -368,41 +408,55 @@ final class DockWatcher: BubbleKeyboardHandling {
 
     // MARK: - Dock click shortcuts
 
-    /// Called from the event tap. Must not block and must not touch Accessibility, so it
-    /// hit-tests against the tile geometry captured on the last hover.
-    ///
-    /// - Parameter location: pointer position in Accessibility (top-left origin) space.
-    /// - Returns: true when the click was consumed by a binding.
-    private func handleDockClick(at location: CGPoint,
-                                 modifiers: ModifierCombo,
-                                 button: DockMouseButton) -> Bool {
-        guard !Preferences.shared.disabled else { return false }
+    /// What the event tap hit-tests against, in its own top-left-origin space.
+    private var tapInterface: WindowTapInterface {
+        WindowTapInterface(
+            bubble: panelController.inputFrame.map {
+                .init(frame: $0, hasFocusedWindow: panelController.focusedWindow != nil)
+            },
+            dockStrip: ScreenGeometry.accessibilityRect(fromAppKit: dockStrip),
+            dockTargets: dockTargets)
+    }
 
-        let appKitPoint = ScreenGeometry.appKitPoint(fromAccessibility: location)
-        guard dockStrip.contains(appKitPoint),
-              let tile = tile(at: appKitPoint, in: tileSnapshot),
-              let bundleURL = tile.bundleURL,
-              let application = runningApplication(for: bundleURL)
-        else { return false }
+    private func runningApplicationsChanged() {
+        bundleIdentifiersAreStale = true
+        rebuildDockTargets()
+    }
 
-        // An unmodified left click is the Dock's own job — never take it.
-        if modifiers.isEmpty && button == .left {
-            if Preferences.shared.hideWhenDockItemClicked { closeBubble() }
-            return false
+    private func rebuildDockTargets() {
+        let running = tileSnapshot.filter { $0.isApplication && $0.isRunning }
+        let urls = Set(running.compactMap(\.bundleURL))
+        let isUnknown = { (url: URL) in
+            self.bundleIdentifiers[url] == nil && !self.unresolvedTiles.contains(url)
         }
-
-        guard let action = DockShortcutStore.shared.action(
-            forBundle: application.bundleIdentifier,
-            modifiers: modifiers,
-            button: button
-        ) else {
-            if Preferences.shared.hideWhenDockItemClicked { closeBubble() }
-            return false
+        // A tile for an application the table has never heard of means the table is behind
+        // — not every process that can own a Dock icon announces its launch.
+        if bundleIdentifiersAreStale || urls.contains(where: isUnknown) {
+            bundleIdentifiersAreStale = false
+            bundleIdentifiers = NSWorkspace.shared.runningApplications.reduce(into: [:]) {
+                guard let url = $1.bundleURL, $0[url] == nil else { return }
+                $0.updateValue($1.bundleIdentifier, forKey: url)
+            }
+            unresolvedTiles = urls.filter { bundleIdentifiers[$0] == nil }
         }
+        dockTargets = running.compactMap { tile in
+            guard let url = tile.bundleURL, let identifier = bundleIdentifiers[url]
+            else { return nil }
+            return .init(frame: tile.frame, bundleURL: url, bundleIdentifier: identifier)
+        }
+        windowManager.publishInterface()
+    }
 
+    /// Follows a Dock click the event tap has already answered: swallowed when `bound`
+    /// names an action, left to the Dock otherwise.
+    private func handleDockClick(_ bound: (action: DockAction, bundleURL: URL)?) {
+        guard let bound else {
+            if Preferences.shared.hideWhenDockItemClicked { closeBubble() }
+            return
+        }
         closeBubble()
-        WindowActions.perform(action, on: application)
-        return true
+        guard let application = runningApplication(for: bound.bundleURL) else { return }
+        WindowActions.perform(bound.action, on: application)
     }
 
     // MARK: - Bubble lifecycle
@@ -545,24 +599,16 @@ final class DockWatcher: BubbleKeyboardHandling {
     /// on it does. On a trackpad the two are one continuous motion — the fingers are
     /// already resting on the card — so this saves the deliberate press that interrupts it.
     ///
-    /// Everything else over the bubble is swallowed rather than passed on: the bubble
-    /// floats above other windows, and a scroll aimed at it must not reach whichever one
-    /// is behind it.
-    private func handleBubbleScroll(at location: CGPoint, deltaY: Int64, deltaX: Int64,
-                                    isMomentum: Bool) -> Bool {
-        guard panelController.isVisible else { return false }
+    /// Everything over the bubble has already been swallowed by the event tap, acted on
+    /// here or not.
+    private func handleBubbleScroll(at location: CGPoint, deltaY: Int64, deltaX: Int64) {
         let point = ScreenGeometry.appKitPoint(fromAccessibility: location)
-        guard panelController.contains(screenPoint: point) else { return false }
-
-        // Coasting is an echo of a flick already acted on, and it outlives the throttle:
-        // momentum events keep arriving for up to a second while the pointer may have
-        // moved to a different card. Swallowed, never acted on.
-        guard !isMomentum else { return true }
+        guard panelController.contains(screenPoint: point) else { return }
 
         // Only a *dominantly* vertical movement is a gesture aimed at a card. A sideways
         // swipe carries a stray ±1 on the vertical axis, and acting on that sign turns a
         // horizontal sweep into an accidental minimise.
-        guard abs(deltaY) > abs(deltaX) else { return true }
+        guard abs(deltaY) > abs(deltaX) else { return }
 
         // "Upward" is a physical gesture, not a sign. With natural scrolling — the
         // system default — fingers moving up report a *negative* vertical delta; with it
@@ -576,12 +622,12 @@ final class DockWatcher: BubbleKeyboardHandling {
         // A flick sends a burst of events. Only the first is acted on, or one gesture
         // would fire a dozen times over — and the shared stamp also keeps the tail of an
         // upward flick from being read as a downward one.
-        guard deltaY != 0, Date().timeIntervalSince(lastBubbleScroll) > 0.5 else { return true }
+        guard deltaY != 0, Date().timeIntervalSince(lastBubbleScroll) > 0.5 else { return }
         lastBubbleScroll = Date()
 
         // Whichever card the pointer is over — the model already tracks it for the hover
         // highlight, so no geometry has to be recomputed here.
-        guard let window = panelController.focusedWindow else { return true }
+        guard let window = panelController.focusedWindow else { return }
 
         // The two vertical gestures mirror each other: up brings the window to the user,
         // down puts it away.
@@ -590,7 +636,6 @@ final class DockWatcher: BubbleKeyboardHandling {
         } else {
             minimize(window)
         }
-        return true
     }
 
     /// Minimises a window from its preview card, leaving the bubble up.

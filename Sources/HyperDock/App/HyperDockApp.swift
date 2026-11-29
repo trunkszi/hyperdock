@@ -45,6 +45,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController = panels
         let manager = WindowManager()
         windowManager = manager
+        manager.availabilityHandler = { [weak self] available in
+            self?.managerAvailabilityChanged(available)
+        }
         let watcher = DockWatcher(panelController: panels, windowManager: manager)
         dockWatcher = watcher
 
@@ -88,10 +91,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard Permissions.shared.hasAccessibility, !servicesStarted,
               let dockWatcher, let windowManager else { return }
         dockWatcher.start()
-        let managerStarted = windowManager.start()
-        servicesStarted = managerStarted
-        SystemTiling.setManagerAvailable(managerStarted)
-        guard managerStarted else { return }
+        windowManager.start()
+    }
+
+    /// Follows the event tap itself rather than `start()`'s answer: the window manager
+    /// retries on its own, so the tap can appear or vanish long after that call returned.
+    private func managerAvailabilityChanged(_ available: Bool) {
+        servicesStarted = available
+        SystemTiling.setManagerAvailable(available)
+        guard available else { return }
         Task { await WindowIndex.shared.startTracking() }
     }
 

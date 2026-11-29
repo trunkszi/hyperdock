@@ -22,21 +22,40 @@ import AppKit
 /// A stale answer is refreshed before the triggering event is classified. Returning the
 /// old `false` while a background refresh runs would let exactly that first Mission
 /// Control click fall into HyperDock's Dock/drag handlers and potentially be swallowed.
-@MainActor
-enum MissionControlDetector {
+///
+/// Asked from the event tap's thread as well as the main one, which is why the event tap
+/// measures for itself instead of reading an answer the main actor published: that answer
+/// would be stale by exactly as long as the main actor was busy.
+nonisolated enum MissionControlDetector {
 
     enum RefreshDecision: Equatable, Sendable {
         case useCachedValue
         case measureNow
     }
 
-    private static var cachedAnswer = false
-    private static var cachedAt = Date.distantPast
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answer = false
+        private var measuredAt = Date.distantPast
+
+        var current: (answer: Bool, measuredAt: Date) { lock.withLock { (answer, measuredAt) } }
+
+        func store(_ answer: Bool, measuredAt: Date) {
+            lock.withLock {
+                // Two threads may measure at once; the later look wins.
+                guard measuredAt >= self.measuredAt else { return }
+                self.answer = answer
+                self.measuredAt = measuredAt
+            }
+        }
+    }
+
+    private static let cache = Cache()
     /// Long enough to absorb a burst of pointer events, short enough that a freshly
     /// opened Mission Control is noticed before the user's pointer reaches a tile.
     private static let cacheLifetime: TimeInterval = 0.25
 
-    nonisolated static func refreshDecision(
+    static func refreshDecision(
         now: Date,
         cachedAt: Date,
         cacheLifetime: TimeInterval
@@ -49,15 +68,17 @@ enum MissionControlDetector {
 
     static var isActive: Bool {
         let now = Date()
-        if refreshDecision(
+        let cached = cache.current
+        guard refreshDecision(
             now: now,
-            cachedAt: cachedAt,
+            cachedAt: cached.measuredAt,
             cacheLifetime: cacheLifetime
-        ) == .measureNow {
-            cachedAt = now
-            cachedAnswer = measure()
-        }
-        return cachedAnswer
+        ) == .measureNow else { return cached.answer }
+        // Outside the lock: the query is a round trip to the WindowServer, and holding it
+        // would have one thread wait on the other's.
+        let answer = measure()
+        cache.store(answer, measuredAt: now)
+        return answer
     }
 
     private static func measure() -> Bool {
@@ -66,7 +87,8 @@ enum MissionControlDetector {
 
         // The smallest display bounds on this machine, as the threshold for "covers a
         // display". Recomputing per call keeps hot-unplugged displays from skewing it.
-        let smallestDisplayWidth = NSScreen.screens.map(\.frame.width).min() ?? 1024
+        // CoreGraphics rather than `NSScreen`, which belongs to the main thread.
+        let smallestDisplayWidth = activeDisplayWidths().min() ?? 1024
 
         for entry in entries {
             guard (entry[kCGWindowOwnerName as String] as? String) == "Dock",
@@ -78,5 +100,13 @@ enum MissionControlDetector {
             return true
         }
         return false
+    }
+
+    private static func activeDisplayWidths() -> [CGFloat] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return [] }
+        return displays.prefix(Int(count)).map { CGDisplayBounds($0).width }
     }
 }
