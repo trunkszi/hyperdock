@@ -11,7 +11,7 @@ import SwiftUI
 /// a synthesised ⌃↑ is ignored — the WindowServer handles the Spaces hotkeys itself and
 /// discards synthetic events, which the same synthesis opening Spotlight with ⌘Space
 /// confirms is specific to those keys rather than a permissions problem.
-enum DockAction: String, CaseIterable, Identifiable, Codable, Sendable {
+nonisolated enum DockAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case quitApp
     case hideApp
     case newWindow
@@ -47,7 +47,7 @@ enum DockAction: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// Which mouse button triggers a shortcut.
-enum DockMouseButton: String, CaseIterable, Identifiable, Codable, Sendable {
+nonisolated enum DockMouseButton: String, CaseIterable, Identifiable, Codable, Sendable {
     case left, middle, right
     var id: String { rawValue }
 
@@ -85,14 +85,14 @@ enum DockMouseButton: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// A modifier-plus-button combination bound to an action.
-struct DockShortcut: Identifiable, Codable, Sendable, Equatable {
+nonisolated struct DockShortcut: Identifiable, Codable, Sendable, Equatable {
     var id = UUID()
     var action: DockAction
     var modifiers: ModifierCombo
     var button: DockMouseButton
 
     /// Renders as `⌃⌥⌘ + Left Click`, matching the original's Event column.
-    var eventDescription: String {
+    @MainActor var eventDescription: String {
         var symbols = ""
         if modifiers.contains(.control) { symbols += "⌃" }
         if modifiers.contains(.option) { symbols += "⌥" }
@@ -106,7 +106,7 @@ struct DockShortcut: Identifiable, Codable, Sendable, Equatable {
 }
 
 /// The shortcut set for one Dock target — either every icon, or one specific app.
-struct DockShortcutScope: Identifiable, Codable, Sendable {
+nonisolated struct DockShortcutScope: Identifiable, Codable, Sendable, Equatable {
     var id = UUID()
     /// `nil` means "Any Dock Item".
     var bundleIdentifier: String?
@@ -169,9 +169,13 @@ final class DockShortcutStore {
 
     /// The action bound to a click, preferring an app-specific binding over the
     /// catch-all one so a per-app override always wins.
-    func action(forBundle bundleIdentifier: String?,
-                modifiers: ModifierCombo,
-                button: DockMouseButton) -> DockAction? {
+    ///
+    /// A function of the scopes handed in, because the event tap asks from its own thread
+    /// with a published copy.
+    nonisolated static func action(in scopes: [DockShortcutScope],
+                                   forBundle bundleIdentifier: String?,
+                                   modifiers: ModifierCombo,
+                                   button: DockMouseButton) -> DockAction? {
         let specific = scopes.first { $0.bundleIdentifier == bundleIdentifier && $0.bundleIdentifier != nil }
         let any = scopes.first { $0.isAnyItem }
 

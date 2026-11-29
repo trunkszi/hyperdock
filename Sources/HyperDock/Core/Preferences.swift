@@ -45,7 +45,9 @@ enum InterfaceLanguage: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// A set of modifier keys, stored as the raw value of `NSEvent.ModifierFlags`.
-struct ModifierCombo: OptionSet, Sendable, Codable, Hashable {
+///
+/// `nonisolated`, like everything else the event tap's thread compares.
+nonisolated struct ModifierCombo: OptionSet, Sendable, Codable, Hashable {
     let rawValue: UInt
     init(rawValue: UInt) { self.rawValue = rawValue }
 

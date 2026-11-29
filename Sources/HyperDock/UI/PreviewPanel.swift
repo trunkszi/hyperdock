@@ -115,6 +115,21 @@ final class PreviewPanelController {
     /// tear the full-size preview down and immediately rebuild it.
     private var focusSettle: Task<Void, Never>?
 
+    /// Fired when the bubble appears, moves, goes away or changes focus, so what the event
+    /// tap hit-tests against can follow.
+    var onPresentationChange: (() -> Void)?
+
+    /// Where the last layout put the bubble. `panel.frame` lags behind it while the panel
+    /// glides to a neighbouring icon, and the tap should aim at where it is going.
+    private var layoutFrame: CGRect = .zero
+
+    /// The area input aimed at the bubble lands in, in Accessibility (top-left origin)
+    /// space, or nil while there is no bubble. Same slack as `contains(screenPoint:)`.
+    var inputFrame: CGRect? {
+        guard panel.isVisible else { return nil }
+        return ScreenGeometry.accessibilityRect(fromAppKit: layoutFrame.insetBy(dx: -4, dy: -4))
+    }
+
     /// The Dock tile the bubble is anchored to, kept so it can be re-laid-out when its
     /// contents change without waiting for the next hover.
     private var lastTileFrame: CGRect?
@@ -130,7 +145,10 @@ final class PreviewPanelController {
         panel.contentView = hosting
         hostingView = hosting
         applyTheme()
-        model.onFocusChange = { [weak self] in self?.syncFullSizePreview() }
+        model.onFocusChange = { [weak self] in
+            self?.syncFullSizePreview()
+            self?.onPresentationChange?()
+        }
     }
 
     /// Applies the Theme preference to the panel.
@@ -220,6 +238,7 @@ final class PreviewPanelController {
             panel.hasShadow = true
             panel.orderFrontRegardless()
         }
+        onPresentationChange?()
     }
 
     /// Fades the bubble out, then tears it down.
@@ -285,6 +304,7 @@ final class PreviewPanelController {
         panel.alphaValue = 1
         panel.hasShadow = true
         model.clear()
+        onPresentationChange?()
     }
 
     /// Drives the full-size preview from whichever tile currently has focus.
@@ -405,6 +425,8 @@ final class PreviewPanelController {
         }
 
         let frame = CGRect(origin: origin, size: metrics.size)
+        layoutFrame = frame
+        onPresentationChange?()
 
         if animated, frame != panel.frame,
            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

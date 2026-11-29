@@ -1,7 +1,7 @@
 import AppKit
 
 /// Where a window lands when dragged to a screen edge or driven by a keyboard shortcut.
-enum SnapZone: Sendable, Equatable {
+nonisolated enum SnapZone: Sendable, Equatable {
     case left, right, top, bottom
     case topLeft, topRight, bottomLeft, bottomRight
     case maximize
