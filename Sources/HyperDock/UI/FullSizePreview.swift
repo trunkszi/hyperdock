@@ -25,6 +25,10 @@ final class FullSizePreviewController {
     /// pointer has moved on is discarded instead of shown.
     private var currentTarget: CGWindowID?
 
+    /// Identifies one appearance of the panel, so a fade that finishes after the next one
+    /// began leaves its shadow alone.
+    private var presentation: UInt = 0
+
     init() {
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
@@ -77,7 +81,7 @@ final class FullSizePreviewController {
             : Preferences.shared.fullSizePreviewDelayFirst
 
         pendingTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(max(0, delayMilliseconds)))
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
             guard !Task.isCancelled, let self else { return }
             await self.present(window, bubbleFrame: bubbleFrame)
         }
@@ -127,7 +131,12 @@ final class FullSizePreviewController {
         // capture afterwards is what made it flash: the window appeared holding either
         // nothing or the *previous* window's image, then swapped a moment later.
         let thumbnail = await ThumbnailEngine.shared.fullSize(window, targetWidth: width * scale)
-        guard !Task.isCancelled, let thumbnail else { return }
+        guard !Task.isCancelled else { return }
+        guard let thumbnail else {
+            // Forgotten, so that hovering this card again tries again.
+            if currentTarget == window.id { currentTarget = nil }
+            return
+        }
 
         // The pointer may have moved on during the capture; presenting now would show a
         // preview of a window the user has already left.
@@ -136,12 +145,15 @@ final class FullSizePreviewController {
         model.window = window
         model.thumbnail = thumbnail
 
+        presentation &+= 1
+        let presentation = presentation
         let alreadyVisible = panel.isVisible
         panel.setFrame(destination, display: alreadyVisible)
 
         if alreadyVisible {
             // Scrubbing between previews: the panel is already up and only its content
             // and geometry change, so there is nothing to fade.
+            panel.hasShadow = true
             panel.invalidateShadow()
         } else {
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -161,8 +173,9 @@ final class FullSizePreviewController {
                     // AppKit delivers this on the main thread; its parameter type just
                     // cannot say so.
                     MainActor.assumeIsolated {
-                        self?.panel.hasShadow = true
-                        self?.panel.invalidateShadow()
+                        guard let self, self.presentation == presentation else { return }
+                        self.panel.hasShadow = true
+                        self.panel.invalidateShadow()
                     }
                 }
             }

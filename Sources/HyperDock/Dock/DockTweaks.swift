@@ -90,7 +90,7 @@ enum DockTweaks {
         guard snapshotStore.data(forKey: snapshotKey) == nil else { return }
         var original: [String: Double] = [:]
         for key in autohideKeys {
-            if let value = defaults.object(forKey: key) as? Double { original[key] = value }
+            if let value = number(key, in: defaults) { original[key] = value }
         }
         if let data = try? JSONEncoder().encode(original) {
             snapshotStore.set(data, forKey: snapshotKey)
@@ -113,7 +113,7 @@ enum DockTweaks {
         var changed = false
         for key in autohideKeys {
             if let value = original[key] {
-                if (defaults.object(forKey: key) as? Double) != value {
+                if number(key, in: defaults) != value {
                     defaults.set(value, forKey: key)
                     changed = true
                 }
@@ -131,7 +131,13 @@ enum DockTweaks {
     private static var defaults: UserDefaults? { UserDefaults(suiteName: domain) }
 
     private static func readDouble(_ key: String) -> Double? {
-        defaults?.object(forKey: key) as? Double
+        defaults.flatMap { number(key, in: $0) }
+    }
+
+    /// Read the way the Dock reads it. `defaults write` without `-float` stores text, and
+    /// taking that for "not set" deleted the user's value on restore.
+    private static func number(_ key: String, in defaults: UserDefaults) -> Double? {
+        defaults.object(forKey: key) == nil ? nil : defaults.double(forKey: key)
     }
 
     private static func write(_ key: String, value: Any) {

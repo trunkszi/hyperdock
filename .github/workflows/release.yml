@@ -22,7 +22,8 @@ jobs:
     steps:
       - name: Checkout
         # v5+ runs on Node 24 (avoids the Node 20 deprecation warning).
-        uses: actions/checkout@v5
+        # Pinned by commit: this job can write to the repository.
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Select Xcode
         run: |
@@ -40,13 +41,17 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen
+        env:
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
         run: |
           # Install from GitHub releases instead of Homebrew.
           # Runner images preinstall third-party taps (aws/tap, azure/bicep, …) that
           # either warn under Homebrew tap-trust or refuse `brew untap` while formulae
           # from those taps are still installed.
           curl -fsSL -o /tmp/xcodegen.zip \
-            https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  /tmp/xcodegen.zip" | shasum -a 256 -c -
           rm -rf /tmp/xcodegen
           unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
           # Archive layout is either a bare binary or a folder containing it.
@@ -60,6 +65,16 @@ jobs:
           install -m 755 "$bin" "$HOME/.local/bin/xcodegen"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/xcodegen" --version
+
+      - name: Run unit tests
+        run: |
+          xcodegen generate --quiet
+          xcodebuild test \
+            -project HyperDock.xcodeproj \
+            -scheme HyperDock \
+            -configuration Debug \
+            -derivedDataPath .build/DerivedData \
+            -only-testing:HyperDockTests
 
       - name: Build Release DMG
         run: |
@@ -82,7 +97,7 @@ jobs:
 
       - name: Publish GitHub Release
         # v3 runs on Node 24 (avoids the Node 20 deprecation warning).
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.title }}

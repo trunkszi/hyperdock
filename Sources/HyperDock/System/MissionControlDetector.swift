@@ -16,8 +16,9 @@ import AppKit
 /// counting that level made this detector fire the instant the user summoned the Dock,
 /// which shut down the very hover previews it exists to protect.
 ///
-/// The check costs one window-list query, so callers on hot paths (pointer moves, scroll
-/// bursts) share a cached answer for a short interval instead of asking every time.
+/// The check costs one window-list query, so a burst of events shares a cached answer for a
+/// short interval — and callers should still ask only once the answer can change what they
+/// do.
 ///
 /// A stale answer is refreshed before the triggering event is classified. Returning the
 /// old `false` while a background refresh runs would let exactly that first Mission
@@ -36,11 +37,11 @@ nonisolated enum MissionControlDetector {
     private final class Cache: @unchecked Sendable {
         private let lock = NSLock()
         private var answer = false
-        private var measuredAt = Date.distantPast
+        private var measuredAt = -TimeInterval.infinity
 
-        var current: (answer: Bool, measuredAt: Date) { lock.withLock { (answer, measuredAt) } }
+        var current: (answer: Bool, measuredAt: TimeInterval) { lock.withLock { (answer, measuredAt) } }
 
-        func store(_ answer: Bool, measuredAt: Date) {
+        func store(_ answer: Bool, measuredAt: TimeInterval) {
             lock.withLock {
                 // Two threads may measure at once; the later look wins.
                 guard measuredAt >= self.measuredAt else { return }
@@ -56,18 +57,19 @@ nonisolated enum MissionControlDetector {
     private static let cacheLifetime: TimeInterval = 0.25
 
     static func refreshDecision(
-        now: Date,
-        cachedAt: Date,
+        now: TimeInterval,
+        cachedAt: TimeInterval,
         cacheLifetime: TimeInterval
     ) -> RefreshDecision {
-        guard now.timeIntervalSince(cachedAt) >= cacheLifetime else {
+        guard now - cachedAt >= cacheLifetime else {
             return .useCachedValue
         }
         return .measureNow
     }
 
     static var isActive: Bool {
-        let now = Date()
+        // Uptime, not the wall clock: set back an hour, that kept the old answer for an hour.
+        let now = ProcessInfo.processInfo.systemUptime
         let cached = cache.current
         guard refreshDecision(
             now: now,

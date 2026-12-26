@@ -36,7 +36,7 @@ nonisolated enum BubbleKey: Sendable {
 /// after the event has already been answered. So nothing below may assume it can still
 /// affect whether an event is swallowed.
 @MainActor
-final class WindowManager {
+final class WindowManager: AuthorizedService {
     /// Every event the tap must receive. Kept as one contract so UI-supported inputs
     /// cannot be added to dispatch while silently omitted from registration.
     nonisolated static let eventMask: CGEventMask =
@@ -80,7 +80,7 @@ final class WindowManager {
     /// only place a press begins.
     private var gestureSerial: UInt = 0
     private var currentZone: SnapZone?
-    private var zoneEnteredAt: Date?
+    private var zoneEnteredAt: TimeInterval?
 
     /// Clears a gesture that never saw its mouse-up.
     ///
@@ -89,18 +89,7 @@ final class WindowManager {
     /// help (`WindowTapPolicy.hasExpired`); this clears the overlay and the writer.
     private var watchdog: Task<Void, Never>?
 
-    /// Serialises the Accessibility writes a drag produces.
-    ///
-    /// One unstructured task per drag event would let writes land out of order on the
-    /// cooperative pool and the window would visibly jitter backwards. Instead each drag
-    /// event replaces a pending target and one worker applies the most recent one; the
-    /// intermediate positions are worthless anyway.
-    private var pendingFrame: CGRect?
-    private var pendingTarget: (id: CGWindowID, pid: pid_t)?
-    /// For a resize grabbed from the left or top, the edges that must not move. See
-    /// `ResizeAnchor`.
-    private var pendingAnchor: ResizeAnchor?
-    private var frameWriter: Task<Void, Never>?
+    private let frameWriter = WindowFrameWriter()
 
     /// Receives the keys the tap took on the bubble's behalf.
     weak var keyboardTarget: (any BubbleKeyboardHandling)?
@@ -136,8 +125,7 @@ final class WindowManager {
 
     // MARK: - Lifecycle
 
-    @discardableResult
-    func start() -> Bool {
+    func start() {
         // First, ahead of anything that can fail: the timer is what turns a failed install
         // into "try again shortly", so it must not depend on the install succeeding.
         startHealthChecks()
@@ -146,7 +134,6 @@ final class WindowManager {
             observePreferences()
         }
         ensureAlive()
-        return tap.exists
     }
 
     func stop() {
@@ -155,8 +142,7 @@ final class WindowManager {
         tap.uninstall()
         loggedOutage = false
         reportedAvailability = nil
-        scrollResolutionTask?.cancel()
-        scrollResolutionTask = nil
+        titleBarResolution.cancel()
         endGesture()
         tapState.clearInput()
     }
@@ -282,8 +268,9 @@ final class WindowManager {
 
         case .beginGesture(let serial, let mode, let origin):
             // Whatever an earlier press left behind — its release was lost, or this one
-            // would not have been taken as new.
-            endGesture()
+            // would not have been taken as new. A finished drag's last frame is not among
+            // it, even if it is still being written.
+            endGesture(discardingWrites: !isIdle)
             gestureSerial = serial
             gesture = .resolving(origin: origin, mode: mode)
             resolveWindow(at: origin, mode: mode, serial: serial)
@@ -368,7 +355,8 @@ final class WindowManager {
                 minimum: CGSize(width: 120, height: 80))
         }
 
-        enqueueFrame(target, anchor: anchor, for: window)
+        frameWriter.enqueue(.init(frame: target, anchor: anchor,
+                                  window: window.id, pid: window.pid))
 
         guard mode == .move, Preferences.shared.snapOnDragToEdge else { return }
         updateSnapPreview(pointer: current)
@@ -431,49 +419,6 @@ final class WindowManager {
         return frame
     }
 
-    /// Coalesces frame writes so only the latest target is ever applied.
-    private func enqueueFrame(_ frame: CGRect, anchor: ResizeAnchor? = nil,
-                              for window: AXCore.HitWindow) {
-        pendingFrame = frame
-        pendingAnchor = anchor
-        pendingTarget = (window.id, window.pid)
-        guard frameWriter == nil else { return }
-
-        frameWriter = Task { [weak self] in
-            while true {
-                // A writer cancelled by `endGesture` must stop here, and must not touch
-                // `frameWriter` on the way out: by the time its last write returns, the
-                // next gesture may have started a writer of its own, and clearing the
-                // reference to it let a third writer start alongside — two loops applying
-                // frames concurrently, landing out of order.
-                guard !Task.isCancelled, let self else { return }
-                guard let frame = self.pendingFrame, let target = self.pendingTarget else {
-                    self.frameWriter = nil
-                    return
-                }
-                let anchor = self.pendingAnchor
-                self.pendingFrame = nil
-                self.pendingAnchor = nil
-                let applied = await AXCore.shared.setFrame(frame, window: target.id,
-                                                           pid: target.pid)
-                guard !Task.isCancelled else { return }
-                // The application chose a different size — a minimum, or a terminal
-                // rounding to whole character cells — so put the held edges back where the
-                // user left them. Not remembered as a floor: a size rounded up to a cell is
-                // no lower bound, and treating it as one stopped such a window shrinking.
-                // A newer drag event supersedes the correction, since it is written next.
-                guard let anchor, let applied, self.pendingFrame == nil,
-                      abs(applied.width - frame.width) > 0.5
-                        || abs(applied.height - frame.height) > 0.5
-                else { continue }
-                let corrected = Self.reanchored(applied, to: anchor)
-                if corrected.origin != applied.origin {
-                    await AXCore.shared.setFrame(corrected, window: target.id, pid: target.pid)
-                }
-            }
-        }
-    }
-
     /// Tracks which snap zone the pointer is in, honouring the two configured delays.
     ///
     /// Driven by a timer rather than only by drag events: a user who moves to the edge
@@ -484,14 +429,14 @@ final class WindowManager {
     private func updateSnapPreview(pointer: CGPoint) {
         let appKitPoint = ScreenGeometry.appKitPoint(fromAccessibility: pointer)
         guard let screen = ScreenGeometry.screen(containing: appKitPoint),
-              let zone = SnapZone.zone(forPointerAt: appKitPoint, in: screen) else {
+              let zone = SnapZone.zone(forPointerAt: appKitPoint, in: screen.frame) else {
             clearZone()
             return
         }
 
         if zone != currentZone {
             currentZone = zone
-            zoneEnteredAt = Date()
+            zoneEnteredAt = ProcessInfo.processInfo.systemUptime
             overlay.hide()
             scheduleZoneCheck(zone: zone, screen: screen, pointer: appKitPoint)
             return
@@ -504,7 +449,7 @@ final class WindowManager {
         let required = requiredDelay(pointer: pointer, screen: screen)
         // Resolve the rect now: `NSScreen` is not Sendable and must not be captured into
         // the timer's closure, whereas a `CGRect` crosses freely.
-        let destination = zone.frame(in: screen)
+        let destination = zone.frame(in: screen.visibleFrame)
         zoneTimer = Timer.scheduledTimer(withTimeInterval: required + 0.01, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.currentZone == zone else { return }
@@ -516,8 +461,8 @@ final class WindowManager {
     private func evaluateZone(zone: SnapZone, screen: NSScreen, pointer: CGPoint) {
         guard let entered = zoneEnteredAt else { return }
         let required = requiredDelay(pointer: pointer, screen: screen)
-        guard Date().timeIntervalSince(entered) >= required else { return }
-        overlay.show(at: zone.frame(in: screen))
+        guard ProcessInfo.processInfo.systemUptime - entered >= required else { return }
+        overlay.show(at: zone.frame(in: screen.visibleFrame))
     }
 
     /// Two delays, as the original has: a longer one for merely being near the border,
@@ -548,27 +493,27 @@ final class WindowManager {
             snapping = nil
         }
 
-        endGesture()
+        endGesture(discardingWrites: false)
 
         guard let (window, zone) = snapping else { return }
         // Where the button came up, not `NSEvent.mouseLocation`: this runs some time after
         // the release, and the pointer may have crossed to another display since.
         guard let screen = ScreenGeometry.screen(
             containing: ScreenGeometry.appKitPoint(fromAccessibility: location)) else { return }
-        let target = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen))
-        Task { await AXCore.shared.setFrame(target, window: window.id, pid: window.pid) }
+        let target = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen.visibleFrame))
+        // Through the writer, so it lands after the drag's last frame.
+        frameWriter.enqueue(.init(frame: target, window: window.id, pid: window.pid))
     }
 
     /// The single teardown path, so no field is ever left behind.
-    private func endGesture() {
+    ///
+    /// - Parameter discardingWrites: false when the user let go, and the last frame is
+    ///   where they want the window; true when the gesture was cut short.
+    private func endGesture(discardingWrites: Bool = true) {
         // By serial, so a press the tap has taken since is left alone.
         tapState.endGesture(serial: gestureSerial)
         gesture = .none
-        pendingFrame = nil
-        pendingTarget = nil
-        pendingAnchor = nil
-        frameWriter?.cancel()
-        frameWriter = nil
+        if discardingWrites { frameWriter.discard() }
         watchdog?.cancel()
         watchdog = nil
         clearZone()
@@ -630,7 +575,7 @@ final class WindowManager {
 
     // MARK: - Title-bar scrolling
 
-    private var scrollResolutionTask: Task<Void, Never>?
+    private let titleBarResolution = SingleFlight()
 
     /// Scrolling on a window's title bar snaps it (vertical) or moves it between Spaces
     /// (horizontal).
@@ -640,18 +585,15 @@ final class WindowManager {
     /// whenever the pointer is anywhere else. The tap has already throttled the burst and
     /// let this event go; what is decided here governs the next one.
     private func resolveTitleBarScroll(at location: CGPoint, deltaX: Int64, deltaY: Int64) {
-        guard scrollResolutionTask == nil else { return }
-        scrollResolutionTask = Task { [weak self] in
-            defer {
-                self?.scrollResolutionTask = nil
-                self?.tapState.finishTitleBarResolution()
-            }
-            guard let hit = await AXCore.shared.window(at: location) else {
-                guard !Task.isCancelled else { return }
+        titleBarResolution.run { [weak self] in
+            let hit = await AXCore.shared.window(at: location)
+            // Cancelled by `stop()`, which clears the tap's side of this as well.
+            guard !Task.isCancelled else { return }
+            defer { self?.tapState.finishTitleBarResolution() }
+            guard let hit else {
                 self?.tapState.noteTitleBar(isOver: false)
                 return
             }
-            guard !Task.isCancelled else { return }
             // The title bar is the top ~28 pt of the window, in Accessibility's
             // top-left-origin space.
             let titleBar = CGRect(x: hit.frame.minX, y: hit.frame.minY,
@@ -692,7 +634,7 @@ final class WindowManager {
         guard let screen = ScreenGeometry.screen(
             containing: ScreenGeometry.appKitPoint(fromAccessibility: hit.frame.origin))
         else { return }
-        let target = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen))
+        let target = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen.visibleFrame))
         await AXCore.shared.setFrame(target, window: hit.id, pid: hit.pid)
     }
 
@@ -707,7 +649,7 @@ final class WindowManager {
     /// being exactly where the previous keyboard snap put it.
     private func occupies(_ zone: SnapZone, on screen: NSScreen, frame: CGRect,
                           window: CGWindowID) -> Bool {
-        let zoneFrame = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen))
+        let zoneFrame = ScreenGeometry.accessibilityRect(fromAppKit: zone.frame(in: screen.visibleFrame))
         let tolerance: CGFloat = 16
         if abs(frame.minX - zoneFrame.minX) <= tolerance,
            abs(frame.minY - zoneFrame.minY) <= tolerance,
@@ -761,7 +703,7 @@ final class WindowManager {
         // without anything being assumed.
         let area = targetScreen.visibleFrame
         let target = ScreenGeometry.accessibilityRect(
-            fromAppKit: targetZone.frame(in: targetScreen))
+            fromAppKit: targetZone.frame(in: area))
         // Addressed by "the focused window of this application", not by window id: the id
         // route goes through `kAXWindowsAttribute`, which several applications under-report
         // badly enough that the snap silently did nothing for all but one of their windows.

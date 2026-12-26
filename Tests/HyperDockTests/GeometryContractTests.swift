@@ -102,3 +102,38 @@ private let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
     let rowHeight = (short / 1.6).rounded() + Design.titleGap + Design.titleHeight
     #expect(4 * rowHeight + 3 * Design.cardGap + chrome.height <= 800)
 }
+
+@Test func aPointerPushedAgainstTheTopEdgeBelongsToThatScreen() {
+    // The pointer at CoreGraphics y = 0 arrives as AppKit y == maxY.
+    let left = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let right = CGRect(x: 1000, y: 0, width: 1000, height: 800)
+    #expect(DisplayLayout.index(for: CGPoint(x: 1500, y: 800), in: [left, right]) == 1)
+
+    // Stacked displays share an edge; its row of pixels is the lower display's top one.
+    let above = CGRect(x: 0, y: 800, width: 1000, height: 800)
+    #expect(DisplayLayout.index(for: CGPoint(x: 500, y: 800), in: [above, left]) == 1)
+    #expect(DisplayLayout.index(for: CGPoint(x: 500, y: 801), in: [left, above]) == 1)
+}
+
+@Test func aPointOffEveryScreenBelongsToTheNearestOne() {
+    let left = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let right = CGRect(x: 1000, y: 0, width: 1000, height: 800)
+    // An auto-hidden bottom Dock, resting just below the right-hand display.
+    #expect(DisplayLayout.index(for: CGPoint(x: 1500, y: -30), in: [left, right]) == 1)
+    #expect(DisplayLayout.index(for: .zero, in: []) == nil)
+}
+
+@Test func crossingDisplaysNeverSkipsTheOneInBetween() {
+    let left = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let middle = CGRect(x: 1000, y: 0, width: 1000, height: 800)
+    let far = CGRect(x: 2000, y: 0, width: 1000, height: 800)
+    // The far display is enumerated first and overlaps exactly as much.
+    #expect(DisplayLayout.neighbour(.right, of: left, in: [far, left, middle]) == 2)
+    #expect(DisplayLayout.neighbour(.left, of: far, in: [left, middle, far]) == 1)
+    #expect(DisplayLayout.neighbour(.right, of: far, in: [left, middle, far]) == nil)
+
+    // A nearer display that only touches diagonally loses to one that lines up.
+    let diagonal = CGRect(x: 1000, y: 900, width: 1000, height: 800)
+    #expect(DisplayLayout.neighbour(.right, of: left, in: [left, diagonal, far]) == 2)
+    #expect(DisplayLayout.neighbour(.right, of: left, in: [left, diagonal]) == 1)
+}

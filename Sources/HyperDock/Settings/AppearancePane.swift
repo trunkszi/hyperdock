@@ -38,10 +38,10 @@ struct AppearancePane: View {
                     .frame(minWidth: 180)
                 }
                 LabeledContent("Previews per row") {
-                    NumberField(value: $preferences.previewsPerRow, range: 1...20, digits: 2)
+                    NumberField(value: $preferences.previewsPerRow, range: Preferences.Range.previewsPerRow, digits: 2)
                 }
                 LabeledContent("Distance from the Dock") {
-                    NumberField(value: $preferences.distanceFromDock, range: 0...400, unit: "px")
+                    NumberField(value: $preferences.distanceFromDock, range: Preferences.Range.distanceFromDock, unit: "px")
                 }
             } header: { Text("Size and layout") } footer: {
                 Text("Previews per row is a maximum. Fewer windows are spread evenly across the rows they need.")

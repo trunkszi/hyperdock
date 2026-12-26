@@ -200,15 +200,15 @@ private nonisolated final class DeliveryCounter: @unchecked Sendable {
 }
 
 @Test func missionControlNeverReturnsAStaleInactiveAnswerForTheTriggeringEvent() {
-    let now = Date()
+    let now: TimeInterval = 1_000
     #expect(MissionControlDetector.refreshDecision(
         now: now,
-        cachedAt: .distantPast,
+        cachedAt: -.infinity,
         cacheLifetime: 0.25
     ) == .measureNow)
     #expect(MissionControlDetector.refreshDecision(
         now: now,
-        cachedAt: now.addingTimeInterval(-0.1),
+        cachedAt: now - 0.1,
         cacheLifetime: 0.25
     ) == .useCachedValue)
 }
@@ -306,4 +306,69 @@ private nonisolated final class DeliveryCounter: @unchecked Sendable {
     #expect(AXCore.checkedValue(wrong) == nil)
     #expect(AXCore.checkedElement(element) != nil)
     #expect(AXCore.checkedElement(wrong) == nil)
+}
+
+@Test func anAccessibilityFrameThatCannotBeReadIsUnknownRatherThanEmpty() {
+    var origin = CGPoint(x: 10, y: 20)
+    var extent = CGSize(width: 300, height: 200)
+    let position = AXValueCreate(.cgPoint, &origin)!
+    let size = AXValueCreate(.cgSize, &extent)!
+
+    #expect(AXCore.frame(position: position, size: size)
+        == CGRect(x: 10, y: 20, width: 300, height: 200))
+    #expect(AXCore.frame(position: nil, size: size) == nil)
+    #expect(AXCore.frame(position: position, size: nil) == nil)
+    // The right container holding the wrong kind of value.
+    #expect(AXCore.frame(position: size, size: position) == nil)
+}
+
+@Test func settingsStoredAsTextAreRestoredInsteadOfDeleted() {
+    let externalName = "HyperDockTests.text.external.\(UUID().uuidString)"
+    let ownerName = "HyperDockTests.text.owner.\(UUID().uuidString)"
+    let external = UserDefaults(suiteName: externalName)!
+    let owner = UserDefaults(suiteName: ownerName)!
+    defer {
+        external.removePersistentDomain(forName: externalName)
+        owner.removePersistentDomain(forName: ownerName)
+    }
+    // What `defaults write <domain> <key> 0.4` leaves behind.
+    external.set("0.4", forKey: "autohide-delay")
+    DockTweaks.captureAutohideValuesIfNeeded(from: external, snapshotStore: owner)
+    external.set(0.0, forKey: "autohide-delay")
+    DockTweaks.restoreAutohideValues(in: external, snapshotStore: owner)
+    #expect(external.double(forKey: "autohide-delay") == 0.4)
+
+    external.set("1", forKey: "EnableTilingByEdgeDrag")
+    SystemTiling.captureOriginalValuesIfNeeded(from: external, snapshotStore: owner)
+    external.set(false, forKey: "EnableTilingByEdgeDrag")
+    SystemTiling.restoreOriginalValues(in: external, snapshotStore: owner)
+    #expect(external.bool(forKey: "EnableTilingByEdgeDrag"))
+}
+
+private func window(_ id: CGWindowID, here: Bool = true, minimized: Bool = false) -> WindowInfo {
+    WindowInfo(id: id, pid: 1, title: "\(id)", applicationName: "A",
+               frame: CGRect(x: 0, y: 0, width: 400, height: 300), spaceNumber: here ? 1 : 2,
+               isOnCurrentSpace: here, isMinimized: minimized, isOnScreen: here && !minimized)
+}
+
+@Test func minimizingAllTouchesOnlyWhatIsOnScreenHere() {
+    let windows = [window(1), window(2, here: false), window(3, minimized: true)]
+    #expect(WindowActions.windowsToMinimize(windows).map(\.id) == [1])
+    #expect(WindowQueryOptions.forActions.includeMinimizedAndHidden)
+}
+
+@Test func removingAPreviewKeepsFocusOnARealWindow() {
+    let model = BubbleModel()
+    model.update(windows: [window(1), window(2), window(3)], applicationName: "A")
+
+    model.hoveredWindow = 1
+    model.remove(1)
+    #expect(model.focusedWindow == nil)
+    #expect(model.focusedWindowID == nil)
+
+    model.keyboardFocusIndex = 1
+    model.remove(2)
+    #expect(model.focusedWindowID == 3)
+    model.remove(3)
+    #expect(model.keyboardFocusIndex == nil)
 }

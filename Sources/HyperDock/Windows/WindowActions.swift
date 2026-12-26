@@ -15,9 +15,9 @@ enum WindowActions {
         // a side effect nobody asked for.
         application.activate()
 
-        // A short hop lets activation land first; a key event sent to an application
-        // that is not yet frontmost is dropped.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        Task {
+            // A key event sent to an application that is not yet frontmost is dropped.
+            _ = await waitUntil(timeout: .seconds(1)) { application.isActive }
             postKey(keyCode: 45 /* n */, flags: .maskCommand, to: application.processIdentifier)
         }
     }
@@ -42,7 +42,7 @@ enum WindowActions {
         let pid = application.processIdentifier
         Task {
             let windows = await WindowIndex.shared.windows(
-                forPID: pid, preferences: WindowQueryOptions.current())
+                forPID: pid, preferences: .forActions)
             for window in windows where window.isMinimized {
                 await AXCore.shared.setMinimized(false, window: window.id, pid: pid)
             }
@@ -54,11 +54,17 @@ enum WindowActions {
         let pid = application.processIdentifier
         Task {
             let windows = await WindowIndex.shared.windows(
-                forPID: pid, preferences: WindowQueryOptions.current())
-            for window in windows where !window.isMinimized {
+                forPID: pid, preferences: .forActions)
+            for window in windowsToMinimize(windows) {
                 await AXCore.shared.setMinimized(true, window: window.id, pid: pid)
             }
         }
+    }
+
+    /// Only what is on screen here: Accessibility cannot reach a window on another desktop,
+    /// and one it happens to remember would be put away without the user seeing it.
+    static func windowsToMinimize(_ windows: [WindowInfo]) -> [WindowInfo] {
+        windows.filter { $0.isOnScreen && $0.isOnCurrentSpace && !$0.isMinimized }
     }
 
     /// Arranges every on-screen window this application has on the current Space into a
@@ -70,29 +76,24 @@ enum WindowActions {
     static func tileWindows(of application: NSRunningApplication) {
         let pid = application.processIdentifier
         Task {
-            let preferences = WindowQueryOptions.current()
-            let windows = await WindowIndex.shared.windows(forPID: pid, preferences: preferences)
+            // In the user's preview order, which is the order the grid fills in.
+            let windows = await WindowIndex.shared.windows(forPID: pid, preferences: .current())
                 .filter { $0.isOnScreen && $0.isOnCurrentSpace }
             guard !windows.isEmpty else { return }
 
-            // Everything that touches `NSScreen` happens in one hop and hands back only
-            // rectangles: `NSScreen` is not `Sendable` and must not cross out of here.
-            //
             // The screen is the one holding the first window, so a set already gathered on
             // one display is tiled there rather than jumping to wherever the pointer is.
             let count = windows.count
             let first = windows[0].frame
-            let cells: [CGRect] = await MainActor.run {
-                let anchor = ScreenGeometry.appKitPoint(
-                    fromAccessibility: CGPoint(x: first.midX, y: first.midY))
-                guard let screen = ScreenGeometry.screen(containing: anchor) else { return [] }
-                let preferences = Preferences.shared
-                return WindowGrid.frames(count: count,
-                                         in: screen.visibleFrame,
-                                         fixedColumns: preferences.tileGridColumns,
-                                         fixedRows: preferences.tileGridRows,
-                                         gap: CGFloat(preferences.tileGridGap))
-            }
+            let anchor = ScreenGeometry.appKitPoint(
+                fromAccessibility: CGPoint(x: first.midX, y: first.midY))
+            guard let screen = ScreenGeometry.screen(containing: anchor) else { return }
+            let preferences = Preferences.shared
+            let cells = WindowGrid.frames(count: count,
+                                          in: screen.visibleFrame,
+                                          fixedColumns: preferences.tileGridColumns,
+                                          fixedRows: preferences.tileGridRows,
+                                          gap: CGFloat(preferences.tileGridGap))
             guard !cells.isEmpty else { return }
 
             for (window, cell) in zip(windows, cells) {
@@ -102,11 +103,21 @@ enum WindowActions {
         }
     }
 
+    /// Quits the application and opens it again once it is gone.
+    ///
+    /// Opening it any earlier only brings forward the copy that is quitting. The wait is
+    /// long enough to answer a save dialog and no longer: a quit the user cancelled must
+    /// not turn into a relaunch when they quit for good later.
     static func relaunch(_ application: NSRunningApplication) {
-        guard let url = application.bundleURL else { return }
-        application.terminate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            NSWorkspace.shared.openApplication(at: url, configuration: .init())
+        guard let url = application.bundleURL, application.terminate() else { return }
+        Task {
+            guard await waitUntil(timeout: .seconds(30), every: .milliseconds(100), {
+                application.isTerminated
+            }) else {
+                Log.windows.info("relaunch abandoned: the application did not quit")
+                return
+            }
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: .init())
         }
     }
 

@@ -7,6 +7,8 @@ DIST="$ROOT/dist"
 APP_NAME="HyperDock"
 NOTARY_PROFILE="${NOTARY_PROFILE:-HyperDockNotary}"
 STAGE=""
+# shellcheck source=scripts/signing-lib.sh
+. "$ROOT/scripts/signing-lib.sh"
 
 cleanup() {
   if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then
@@ -19,19 +21,14 @@ VERSION=$(grep 'MARKETING_VERSION:' project.yml | head -1 | sed 's/.*"\(.*\)".*/
 DMG="$DIST/$APP_NAME.dmg"
 
 echo "==> Building Release $VERSION"
-CONFIG=Release "$ROOT/scripts/build.sh" >/dev/null
+CONFIG=Release "$ROOT/scripts/build.sh"
 APP="/Applications/$APP_NAME.app"
 [ -d "$APP" ] || { echo "==> Build did not produce $APP"; exit 1; }
 
-if codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "get-task-allow"; then
+ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null || true)"
+if [[ "$ENTITLEMENTS" == *get-task-allow* ]]; then
   echo "==> REFUSING: the bundle carries get-task-allow."
   echo "    CODE_SIGN_INJECT_BASE_ENTITLEMENTS must be NO for Release in project.yml."
-  exit 1
-fi
-
-if find "$APP/Contents/MacOS" -maxdepth 1 -type f \
-    \( -name '*.debug.dylib' -o -name '__preview.dylib' \) | grep -q .; then
-  echo "==> REFUSING: the Release bundle carries Xcode debug/preview dylibs."
   exit 1
 fi
 
@@ -41,10 +38,7 @@ DEV_ID=$(security find-identity -v -p codesigning 2>/dev/null \
 
 if [ -n "$DEV_ID" ]; then
   echo "    identity: $DEV_ID"
-  codesign --force --deep --timestamp --options runtime \
-    --sign "$DEV_ID" \
-    --entitlements Sources/HyperDock/Resources/HyperDock.entitlements \
-    "$APP"
+  sign_bundle "$APP" "$DEV_ID" --timestamp
   DISTRIBUTABLE=yes
 else
   echo "    No 'Developer ID Application' certificate found — keeping the local signature."

@@ -17,7 +17,11 @@ import CoreGraphics
 /// top is 1477, but the pointer reported AppKit y = 980.7 against CoreGraphics y = 459.3,
 /// and 980.7 + 459.3 = 1440.0 exactly — the primary display's height. Using 1477 offset
 /// every conversion by 37 pt, which is enough to make Dock hit-testing miss entirely.
-nonisolated enum ScreenGeometry {
+///
+/// Bound to the main actor because `NSScreen` is. The choices that need no live screen are
+/// in `DisplayLayout`.
+@MainActor
+enum ScreenGeometry {
 
     /// The y coordinate every conversion mirrors around: the height of the display that
     /// sits at AppKit's origin.
@@ -25,11 +29,16 @@ nonisolated enum ScreenGeometry {
         if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) {
             return primary.frame.height
         }
-        return NSScreen.main?.frame.height ?? 0
+        return NSScreen.screens.first?.frame.height ?? 0
     }
 
     /// Top-left origin point to AppKit's bottom-left origin.
     static func appKitPoint(fromAccessibility point: CGPoint) -> CGPoint {
+        CGPoint(x: point.x, y: primaryHeight - point.y)
+    }
+
+    /// AppKit point back to top-left origin.
+    static func accessibilityPoint(fromAppKit point: CGPoint) -> CGPoint {
         CGPoint(x: point.x, y: primaryHeight - point.y)
     }
 
@@ -50,9 +59,22 @@ nonisolated enum ScreenGeometry {
                height: rect.height)
     }
 
-    /// The screen containing a point given in AppKit coordinates.
+    /// The screen a point in AppKit coordinates belongs to, or the nearest one when it lies
+    /// off every screen. Nil only with no screens at all.
+    ///
+    /// Never `NSScreen.main`: that is the screen with keyboard focus, which says nothing
+    /// about where a point is. An auto-hidden Dock's tiles sit just off their screen, and
+    /// answering with the focused one put the hover strip on the wrong display.
     static func screen(containing point: CGPoint) -> NSScreen? {
-        NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        let screens = NSScreen.screens
+        return DisplayLayout.index(for: point, in: screens.map(\.frame)).map { screens[$0] }
+    }
+
+    /// The display adjacent to a screen in a direction, or nil at the desktop's edge.
+    static func screen(_ direction: SnapZone.Direction, of screen: NSScreen) -> NSScreen? {
+        let screens = NSScreen.screens
+        return DisplayLayout.neighbour(direction, of: screen.frame, in: screens.map(\.frame))
+            .map { screens[$0] }
     }
 
     /// Which edge of its screen the Dock occupies, inferred from the Dock's own
@@ -61,52 +83,74 @@ nonisolated enum ScreenGeometry {
     /// `defaults read com.apple.dock orientation` cannot be used: when the Dock is at
     /// the bottom the key is simply absent. And with auto-hide on, `visibleFrame`
     /// reserves no space for the Dock, so it is not a detector either.
-    /// The display adjacent to a screen in a direction, or nil at the desktop's edge.
-    ///
-    /// Adjacency is judged on full `frame`s in AppKit coordinates. Among candidates
-    /// beyond the given edge, the one sharing the most perpendicular overlap wins, so a
-    /// display sitting diagonally is only chosen when nothing lines up better. The 1 pt
-    /// slack absorbs the rounding in user-arranged layouts, which rarely share edges to
-    /// the point.
-    static func screen(_ direction: SnapZone.Direction, of screen: NSScreen) -> NSScreen? {
-        let base = screen.frame
-        var best: (screen: NSScreen, overlap: CGFloat)?
-        // Compared by frame, not identity: AppKit usually vends cached NSScreen
-        // instances, but nothing documents that two fetches return the same objects,
-        // and a display's frame is unique within one arrangement.
-        for candidate in NSScreen.screens where candidate.frame != screen.frame {
-            let frame = candidate.frame
-            let qualifies: Bool
-            let overlap: CGFloat
-            switch direction {
-            case .right:
-                qualifies = frame.minX >= base.maxX - 1
-                overlap = min(frame.maxY, base.maxY) - max(frame.minY, base.minY)
-            case .left:
-                qualifies = frame.maxX <= base.minX + 1
-                overlap = min(frame.maxY, base.maxY) - max(frame.minY, base.minY)
-            case .up:
-                qualifies = frame.minY >= base.maxY - 1
-                overlap = min(frame.maxX, base.maxX) - max(frame.minX, base.minX)
-            case .down:
-                qualifies = frame.maxY <= base.minY + 1
-                overlap = min(frame.maxX, base.maxX) - max(frame.minX, base.minX)
-            }
-            guard qualifies else { continue }
-            if best == nil || overlap > best!.overlap {
-                best = (candidate, overlap)
-            }
-        }
-        return best?.screen
-    }
-
     static func dockEdge(forDockFrame frame: CGRect) -> DockEdge {
         guard frame.width > 0, frame.height > 0 else { return .bottom }
         if frame.width > frame.height { return .bottom }
 
         let midX = frame.midX
-        let screenMidX = (screen(containing: appKitPoint(fromAccessibility: CGPoint(x: midX, y: frame.midY)))
-            ?? NSScreen.main)?.frame.midX ?? midX
+        let screenMidX = screen(containing: appKitPoint(
+            fromAccessibility: CGPoint(x: midX, y: frame.midY)))?.frame.midX ?? midX
         return midX < screenMidX ? .left : .right
+    }
+}
+
+/// Which display a point or a direction leads to, over plain AppKit-space frames.
+nonisolated enum DisplayLayout {
+
+    static func index(for point: CGPoint, in frames: [CGRect]) -> Int? {
+        frames.firstIndex { contains(point, in: $0) }
+            ?? frames.indices.min {
+                squaredDistance(from: point, to: frames[$0])
+                    < squaredDistance(from: point, to: frames[$1])
+            }
+    }
+
+    /// The display next to `base` in a direction.
+    ///
+    /// Displays that line up with `base` come before diagonal ones, then the nearest, then
+    /// the one sharing the longest edge. Overlap alone cannot decide: in a row of equal
+    /// displays the far one overlaps exactly as much as the one in between.
+    ///
+    /// The 1 pt slack absorbs the rounding in user-arranged layouts, which rarely share
+    /// edges to the point.
+    static func neighbour(_ direction: SnapZone.Direction, of base: CGRect,
+                          in frames: [CGRect]) -> Int? {
+        frames.indices.compactMap { index -> (index: Int, isAligned: Bool,
+                                              distance: CGFloat, overlap: CGFloat)? in
+            let frame = frames[index]
+            guard frame != base else { return nil }
+            let distance: CGFloat
+            let overlap: CGFloat
+            switch direction {
+            case .right, .left:
+                distance = direction == .right ? frame.minX - base.maxX : base.minX - frame.maxX
+                overlap = min(frame.maxY, base.maxY) - max(frame.minY, base.minY)
+            case .up, .down:
+                distance = direction == .up ? frame.minY - base.maxY : base.minY - frame.maxY
+                overlap = min(frame.maxX, base.maxX) - max(frame.minX, base.minX)
+            }
+            guard distance >= -1 else { return nil }
+            return (index, overlap > 0, distance, overlap)
+        }
+        .min {
+            if $0.isAligned != $1.isAligned { return $0.isAligned }
+            if abs($0.distance - $1.distance) > 1 { return $0.distance < $1.distance }
+            return $0.overlap > $1.overlap
+        }?.index
+    }
+
+    /// Open at the bottom, closed at the top — the reverse of `CGRect.contains`.
+    ///
+    /// The pointer's range is half-open in CoreGraphics' top-left space, and flipping it
+    /// moves the closed end to the top: the topmost row of pixels arrives as `y == maxY`.
+    private static func contains(_ point: CGPoint, in frame: CGRect) -> Bool {
+        point.x >= frame.minX && point.x < frame.maxX
+            && point.y > frame.minY && point.y <= frame.maxY
+    }
+
+    private static func squaredDistance(from point: CGPoint, to frame: CGRect) -> CGFloat {
+        let dx = max(frame.minX - point.x, 0, point.x - frame.maxX)
+        let dy = max(frame.minY - point.y, 0, point.y - frame.maxY)
+        return dx * dx + dy * dy
     }
 }

@@ -20,11 +20,11 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     # Verified: with MainActor default isolation, every AX/CG value type that is
-    # touched off-main must be marked `nonisolated` (SE-0449). See docs/PLAN.md 3.9.
+    # touched off-main must be marked `nonisolated` (SE-0449).
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
     SWIFT_STRICT_CONCURRENCY: complete
-    MARKETING_VERSION: "1.0.2"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "1.0.3"
+    CURRENT_PROJECT_VERSION: "4"
     # Signing is done by scripts/build.sh after the build, not here: it picks the local
     # certificate from scripts/setup-signing.sh when present so TCC grants survive a
     # rebuild, and falls back to ad-hoc. Never import an identity interactively —
@@ -56,6 +56,11 @@ targets:
         # App Sandbox MUST stay off: sandboxed processes cannot call
         # AXUIElementCopyAttributeValue against other applications.
         ENABLE_APP_SANDBOX: NO
+        # Xcode otherwise moves the real executable into HyperDock.debug.dylib and adds
+        # __preview.dylib. scripts/build.sh signs with the hardened runtime, whose library
+        # validation refuses a dylib without a team identifier, and a Release dylib kept
+        # test coverage symbols despite ENABLE_CODE_COVERAGE=NO.
+        ENABLE_DEBUG_DYLIB: NO
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
@@ -68,10 +73,6 @@ targets:
           # Xcode's generated scheme enables coverage when a test target exists. A
           # shipped binary must not carry LLVM counters or mapping sections.
           ENABLE_CODE_COVERAGE: NO
-          # Xcode 26 defaults this to YES even for Release, moving the real executable
-          # into HyperDock.debug.dylib and adding __preview.dylib. That dylib also kept
-          # test coverage symbols despite ENABLE_CODE_COVERAGE=NO.
-          ENABLE_DEBUG_DYLIB: NO
           SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-O"
     dependencies:

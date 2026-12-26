@@ -39,8 +39,10 @@ nonisolated final class WindowTap: @unchecked Sendable {
         CGEvent.tapEnable(tap: port, enable: true)
     }
 
-    /// Builds the tap and parks its run loop source on a thread of its own.
+    /// Builds the tap and parks its run loop source on a thread of its own, replacing any
+    /// tap already there.
     func install(mask: CGEventMask) -> Bool {
+        uninstall()
         // .cgSessionEventTap, not .cghidEventTap: the HID location requires root and
         // CGEvent.tapCreate simply returns nil without it.
         guard let created = CGEvent.tapCreate(
@@ -53,14 +55,15 @@ nonisolated final class WindowTap: @unchecked Sendable {
                 let tap = Unmanaged<WindowTap>.fromOpaque(refcon).takeUnretainedValue()
                 return tap.handle(type: type, event: event)
             },
-            // Unretained is safe: `WindowManager` owns this object for the process's life.
+            // Unretained is safe: callbacks run only on the tap's thread, and that thread
+            // keeps this object alive until it has returned from its last one.
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
 
-        let thread = TapThread()
+        let thread = TapThread(owner: self)
         thread.start()
         guard let loop = thread.waitUntilReady() else {
-            thread.cancel()
+            thread.finish()
             CFMachPortInvalidate(created)
             return false
         }
@@ -74,8 +77,7 @@ nonisolated final class WindowTap: @unchecked Sendable {
 
         CFRunLoopAddSource(loop, source, .commonModes)
         CGEvent.tapEnable(tap: created, enable: true)
-        // The thread is parked in a timed wait, so a source added from outside is not
-        // picked up until that returns. Waking it makes the tap live now.
+        // A source added from outside does not wake a loop already waiting.
         CFRunLoopWakeUp(loop)
         return true
     }
@@ -95,8 +97,7 @@ nonisolated final class WindowTap: @unchecked Sendable {
         // one more process it waits on.
         if let port { CFMachPortInvalidate(port) }
         source = nil
-        thread?.cancel()
-        if let loop = thread?.loop { CFRunLoopWakeUp(loop) }
+        thread?.finish()
         thread = nil
     }
 
@@ -173,15 +174,30 @@ nonisolated final class WindowTap: @unchecked Sendable {
 ///
 /// `Thread` rather than a `DispatchQueue`: a `CGEventTap` needs a `CFRunLoop`, and a queue
 /// has none of its own that outlives a single block.
-private nonisolated final class TapThread: Thread, @unchecked Sendable {
+nonisolated final class TapThread: Thread, @unchecked Sendable {
     private let ready = DispatchSemaphore(value: 0)
     private let loopLock = NSLock()
     private var storedLoop: CFRunLoop?
 
+    /// Held until the thread is done, because the tap's callback refers to it unretained.
+    private let owner: AnyObject
+
+    /// Keeps the loop waiting while the tap's own source is not there. A run loop with no
+    /// source returns at once instead of waiting, so between a port dying and the health
+    /// check noticing, this thread span at the highest priority on the machine.
+    ///
+    /// Doubles as the stop signal: once signalled it stays so until the loop sees it, which
+    /// `CFRunLoopStop` does not promise to a loop between two turns.
+    private let keepAlive: CFRunLoopSource
+
     /// The loop, once the thread has published it. Read from the main actor.
     var loop: CFRunLoop? { loopLock.withLock { storedLoop } }
 
-    override init() {
+    init(owner: AnyObject) {
+        self.owner = owner
+        var context = CFRunLoopSourceContext()
+        context.perform = { _ in }
+        keepAlive = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)
         super.init()
         name = "com.hyperdock.HyperDock.window-tap"
         // Every click on the machine waits for this thread to be scheduled.
@@ -189,18 +205,26 @@ private nonisolated final class TapThread: Thread, @unchecked Sendable {
     }
 
     override func main() {
-        loopLock.withLock { storedLoop = CFRunLoopGetCurrent() }
+        let current = CFRunLoopGetCurrent()
+        CFRunLoopAddSource(current, keepAlive, .commonModes)
+        loopLock.withLock { storedLoop = current }
         ready.signal()
 
-        // A bare `CFRunLoopRun()` returns immediately while the loop has no sources, and
-        // the source is added by the installer *after* this signals. A timed wait has no
-        // such race, and gives `cancel()` a point at which it is noticed. The pool is
-        // drained per turn because this thread never otherwise returns to one.
+        // One source handled per turn, so the pool is drained after each event: this
+        // thread never otherwise returns to one.
         while !isCancelled {
             autoreleasepool {
-                _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
+                _ = CFRunLoopRunInMode(.defaultMode, .greatestFiniteMagnitude, true)
             }
         }
+    }
+
+    /// Ends the thread after the callback it may be in. Does not wait for it: that callback
+    /// can be asking the window server something.
+    func finish() {
+        cancel()
+        CFRunLoopSourceSignal(keepAlive)
+        if let loop { CFRunLoopWakeUp(loop) }
     }
 
     /// Blocks until the thread has a run loop to hand out.

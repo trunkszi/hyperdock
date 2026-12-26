@@ -205,6 +205,21 @@ final class BubbleModel {
         thumbnails = thumbnails.filter { live.contains($0.key) }
     }
 
+    /// Takes one preview out, keeping keyboard focus on the preview it was on.
+    ///
+    /// When that is the one removed, focus stays in place and lands on its neighbour. Left
+    /// alone, hover kept naming a window that was gone — holding its full-size preview up —
+    /// and the keyboard index silently came to mean a different window.
+    func remove(_ id: CGWindowID) {
+        guard let removed = windows.firstIndex(where: { $0.id == id }) else { return }
+        windows.remove(at: removed)
+        thumbnails[id] = nil
+        if hoveredWindow == id { hoveredWindow = nil }
+        guard let index = keyboardFocusIndex else { return }
+        let shifted = removed < index ? index - 1 : index
+        keyboardFocusIndex = windows.isEmpty ? nil : min(shifted, windows.count - 1)
+    }
+
     func clear() {
         windows = []
         thumbnails = [:]

@@ -1,11 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
-KEYCHAIN_NAME="hyperdock-signing"
-KEYCHAIN="$HOME/Library/Keychains/${KEYCHAIN_NAME}.keychain-db"
-KEYCHAIN_REF="${KEYCHAIN_NAME}.keychain"
-PASSWORD="hyperdock-local"
-IDENTITY="HyperDock Local Signing"
+cd "$(dirname "$0")/.."
+# shellcheck source=scripts/signing-lib.sh
+. scripts/signing-lib.sh
+KEYCHAIN="$SIGN_KEYCHAIN"
+KEYCHAIN_REF="$SIGN_KEYCHAIN_REF"
+IDENTITY="$SIGN_IDENTITY"
+PASSWORD="$(openssl rand -hex 24)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -18,8 +20,7 @@ guard() {
   now="$(pgrep -x SecurityAgent | head -1 || true)"
   if [ -n "$now" ] && [ "$now" != "$BASELINE_AGENT" ]; then
     echo "!! A SecurityAgent prompt appeared during: $step"
-    echo "!! Dismissing it and aborting so the screen does not lock up."
-    kill -9 "$now" 2>/dev/null || true
+    echo "!! Aborting. Press Cancel in the prompt: it may belong to another program."
     rollback
     exit 1
   fi
@@ -27,8 +28,9 @@ guard() {
 
 rollback() {
   echo "==> Rolling back"
+  # Deleting a keychain also takes it, and only it, off the search list.
   security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
-  security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null || true
+  rm -f "$SIGN_PASSWORD_FILE"
   echo "==> Rolled back. The build script will keep using ad-hoc signing."
 }
 
@@ -36,6 +38,7 @@ echo "==> Removing any previous signing keychain"
 security delete-keychain "$KEYCHAIN_REF" 2>/dev/null || true
 
 echo "==> Creating dedicated keychain (login keychain untouched)"
+(umask 077 && printf '%s' "$PASSWORD" >"$SIGN_PASSWORD_FILE")
 security create-keychain -p "$PASSWORD" "$KEYCHAIN_REF"
 guard "create-keychain"
 
@@ -70,7 +73,7 @@ fi
 
 echo "==> Importing into the dedicated keychain"
 security import "$WORK/identity.p12" -k "$KEYCHAIN_REF" -P "$PASSWORD" \
-  -T /usr/bin/codesign -T /usr/bin/security -A >/dev/null
+  -T /usr/bin/codesign -T /usr/bin/security >/dev/null
 guard "import"
 
 echo "==> Pre-authorising codesign to use the private key"
@@ -79,12 +82,11 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: \
 guard "set-key-partition-list"
 
 echo "==> Adding the keychain to the search list"
-security list-keychains -d user -s \
-  "$HOME/Library/Keychains/login.keychain-db" "$KEYCHAIN"
+add_to_keychain_search_list "$KEYCHAIN" || { rollback; exit 1; }
 guard "list-keychains"
 
 echo "==> Verifying the identity is present"
-if ! security find-identity "$KEYCHAIN_REF" | grep -q "$IDENTITY"; then
+if [[ "$(security find-identity "$KEYCHAIN_REF")" != *"$IDENTITY"* ]]; then
   echo "!! Identity not found in the keychain."
   rollback
   exit 1

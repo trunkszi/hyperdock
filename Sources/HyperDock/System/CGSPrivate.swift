@@ -52,19 +52,6 @@ nonisolated enum CGS {
                                      UnsafeMutablePointer<UInt64>,
                                      UnsafeMutablePointer<UInt64>) -> Unmanaged<CFArray>?).self)
 
-    private static let _moveWindowsToManagedSpace =
-        resolve("CGSMoveWindowsToManagedSpace",
-                as: (@convention(c) (ConnectionID, CFArray, SpaceID) -> Void).self)
-
-    private static let _getConnectionIDForPSN =
-        resolve("CGSGetConnectionIDForPSN",
-                as: (@convention(c) (ConnectionID, UnsafeRawPointer, UnsafeMutablePointer<ConnectionID>) -> Int32).self)
-
-    /// True when the Space SPI resolved and the feature can be offered at all.
-    static var isAvailable: Bool {
-        _mainConnectionID != nil && _copyManagedDisplaySpaces != nil
-    }
-
     static var connectionID: ConnectionID? {
         _mainConnectionID?()
     }
@@ -241,31 +228,6 @@ nonisolated enum CGS {
                                          fallbackCandidates: fallbacks)
     }
 
-    /// Where to go to reach *any* window of an application, for when a particular window
-    /// can no longer be found.
-    ///
-    /// Some applications retire and recreate their windows constantly — measured on Surge
-    /// Dashboard, whose 1785x1016 main window vanished and came back under new ids inside
-    /// one session, and on WeChat, whose main window the Space SPI reports as belonging
-    /// nowhere. A preview card captured a moment earlier can therefore name a window that
-    /// the window server no longer places anywhere, and switching to "its" Space is not
-    /// possible because it no longer has one.
-    ///
-    /// Falling back to a sibling window keeps the user going where the application lives
-    /// instead of having it activate on whatever desktop happens to be showing.
-    static func spaceToReach(applicationWithPID pid: pid_t) -> SpaceID? {
-        guard let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
-                as? [[String: Any]] else { return nil }
-        for entry in info {
-            guard (entry[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                  (entry[kCGWindowLayer as String] as? Int) == 0,
-                  let id = entry[kCGWindowNumber as String] as? CGWindowID
-            else { continue }
-            if let destination = spaceToReach(window: id) { return destination }
-        }
-        return nil
-    }
-
     /// The window server's own view of one application's windows.
     ///
     /// Deliberately not routed through `WindowIndex`: that applies the user's preferences
@@ -371,57 +333,11 @@ nonisolated enum CGS {
         return false
     }
 
-    /// The Space next to the one a window is on, for "send this window one desktop over".
-    ///
-    /// Walks the display's own Space order — the Mission Control left-to-right order —
-    /// and stops at the ends rather than wrapping, matching how the system's own
-    /// "move to next desktop" behaves.
-    static func neighbouringSpace(of window: CGWindowID, forward: Bool) -> SpaceID? {
-        let current = spaces(forWindow: window)
-        guard let home = current.first else { return nil }
-
-        for display in managedDisplaySpaces() {
-            let desktops = display.spaces.filter { $0.type == 0 }
-            guard let index = desktops.firstIndex(where: { $0.id == home }) else { continue }
-            let next = forward ? index + 1 : index - 1
-            guard desktops.indices.contains(next) else { return nil }
-            return desktops[next].id
-        }
-        return nil
-    }
-
-    /// Moves a window to another Space, and reports whether it actually went.
-    ///
-    /// The check is not defensive padding. `CGSMoveWindowsToManagedSpace` returns `void`,
-    /// and on macOS 26 it silently does nothing to a window this process does not own —
-    /// measured against TextEdit, from our own connection and from the owning
-    /// application's alike. Reading the membership back is the only way to tell, and
-    /// without it every caller is told the move succeeded when nothing happened.
-    @discardableResult
-    static func move(window: CGWindowID, toSpace space: SpaceID) -> Bool {
-        guard let cid = connectionID, let moveWindows = _moveWindowsToManagedSpace else {
-            return false
-        }
-        moveWindows(cid, [NSNumber(value: window)] as CFArray, space)
-        return spaces(forWindow: window).contains(space)
-    }
-
-    /// The `ManagedSpaceID` for a user-visible desktop number, or nil if there is none.
-    static func spaceID(forNumber number: Int) -> SpaceID? {
-        for display in managedDisplaySpaces() {
-            if let match = display.spaces.first(where: { $0.type == 0 && $0.number == number }) {
-                return match.id
-            }
-        }
-        return nil
-    }
-
     /// Every window currently living on the given Space, newest first.
     ///
     /// This is the reliable direction: it sees windows on Spaces the user is not
     /// currently viewing, which `kAXWindowsAttribute` cannot (that attribute is
     /// filtered to the current Space).
-    /// Windows registered on a Space.
     ///
     /// `visibleOnly` selects option mask 0x2 instead of 0x7: the smaller set holds only
     /// windows the Space would actually render — measured here, it excludes minimised

@@ -38,7 +38,7 @@ struct GeneralPane: View {
                     Text("Enable window previews")
                 }
                 LabeledContent("Activation Delay") {
-                    NumberField(value: $preferences.activationDelay, range: 0...5000, unit: "ms")
+                    NumberField(value: $preferences.activationDelay, range: Preferences.Range.delay, unit: "ms")
                 }
             } header: { EmptyView() } footer: {
                 Text("How long the pointer must rest on a Dock icon before previews appear.")

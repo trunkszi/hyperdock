@@ -8,7 +8,7 @@ HyperDock is a menu-bar (agent) app for macOS: no Dock tile of its own, runs in 
 
 | | |
 |---|---|
-| **Version** | 1.0.2 |
+| **Version** | 1.0.3 |
 | **Platform** | macOS 26.0+, Apple Silicon (`arm64`) |
 | **Bundle ID** | `com.hyperdock.HyperDock` |
 | **Languages** | English, Simplified Chinese |
@@ -102,7 +102,7 @@ open /Applications/HyperDock.app
 
 Produces `dist/HyperDock.dmg`. If a **Developer ID Application** certificate and Notary credentials (`HyperDockNotary` profile) are available, the script also signs and notarizes for distribution. Otherwise it packages a locally signed image suitable for your own machines.
 
-GitHub Actions builds on `main` publish the same DMG on [Releases](../../releases). Those CI builds are typically **ad-hoc signed** (no Developer ID on the runner). After downloading a DMG from the browser or AirDrop, Gatekeeper may block it because of the quarantine flag. Clear it before opening:
+GitHub Actions runs the tests on `main` and, when they pass, publishes the same DMG on [Releases](../../releases). Those CI builds are typically **ad-hoc signed** (no Developer ID on the runner). After downloading a DMG from the browser or AirDrop, Gatekeeper may block it because of the quarantine flag. Clear it before opening:
 
 ```bash
 xattr -d com.apple.quarantine /path/to/HyperDock.dmg
@@ -138,6 +138,8 @@ hyperdock/
 │   ├── build.sh                # Generate project, build, install, sign
 │   ├── release.sh              # Release build + DMG (+ optional notarize)
 │   ├── setup-signing.sh        # Local self-signed identity for stable TCC
+│   ├── signing-lib.sh          # Shared by the signing and packaging scripts
+│   ├── clean-install.sh        # Remove an install, its grants and identity
 │   └── make-icon.swift         # Generate AppIcon.iconset
 ├── Sources/HyperDock/
 │   ├── App/                    # Entry point, status item
@@ -149,7 +151,7 @@ hyperdock/
 │   ├── UI/                     # Preview bubble, tiles, full-size preview
 │   ├── Windows/                # Snap, grid, window index, actions
 │   └── Resources/              # Info.plist, entitlements, icon, strings
-└── Tests/HyperDockTests/       # Contract tests (lifecycle, input)
+└── Tests/HyperDockTests/       # Contract tests (input, geometry, navigation, lifecycle)
 ```
 
 The Xcode project is **generated** on every build (`xcodegen generate`). Do not commit `HyperDock.xcodeproj/`, `.build/`, or `dist/` — they are gitignored.
@@ -164,6 +166,10 @@ xcodegen generate
 
 # Build with the script (recommended)
 ./scripts/build.sh
+
+# Run the tests; safe beside an installed copy, whose settings they do not touch
+xcodebuild test -project HyperDock.xcodeproj -scheme HyperDock \
+  -derivedDataPath .build/DerivedData -only-testing:HyperDockTests
 
 # Open in Xcode after generating
 open HyperDock.xcodeproj
@@ -193,7 +199,7 @@ open HyperDock.xcodeproj
 
 ## Uninstall
 
-1. Quit HyperDock from the menu-bar icon (or disable launch at login in Settings).
+1. Turn off launch at login in Settings, then quit HyperDock from the menu-bar icon.
 2. Remove the app: `rm -rf /Applications/HyperDock.app`
 3. Optional cleanup:
 
@@ -202,7 +208,7 @@ open HyperDock.xcodeproj
 defaults delete com.hyperdock.HyperDock 2>/dev/null || true
 ```
 
-If you used “Reveal a hidden Dock instantly”, turn that option off before quitting so Dock defaults can be restored, or reset settings from **General → Reset All Settings…**.
+Quit HyperDock from its menu before removing it. A normal quit puts back the Dock and window-tiling settings it changed; if it crashed or was force-quit, open it once more and quit, and only then delete its preferences.
 
 ---
 

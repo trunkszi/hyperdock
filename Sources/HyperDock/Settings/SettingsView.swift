@@ -129,7 +129,7 @@ struct NumberField: View {
     /// activation delay large enough to overflow on conversion.
     private var clamped: Binding<Int> {
         Binding(get: { value },
-                set: { value = min(max($0, range.lowerBound), range.upperBound) })
+                set: { value = $0.clamped(to: range) })
     }
 
     var body: some View {
@@ -160,17 +160,22 @@ struct NumberField: View {
 /// A fractional-seconds field, for the snap delays.
 struct DecimalField: View {
     @Binding var value: Double
+    var range: ClosedRange<Double>
     var unit: LocalizedStringKey?
 
     @ScaledMetric(relativeTo: .body) private var digitWidth: CGFloat = 11
 
+    private var clamped: Binding<Double> {
+        Binding(get: { value }, set: { value = $0.clamped(to: range) })
+    }
+
     var body: some View {
         HStack(spacing: 4) {
-            TextField("", value: $value, format: .number.precision(.fractionLength(0...2)))
+            TextField("", value: clamped, format: .number.precision(.fractionLength(0...2)))
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .frame(width: 4 * digitWidth + 16)
-            Stepper("", value: $value, in: 0...10, step: 0.1)
+            Stepper("", value: $value, in: range, step: 0.1)
                 .labelsHidden()
             if let unit {
                 Text(unit)

@@ -7,7 +7,7 @@ import Foundation
 ///
 /// | need                        | source                                          |
 /// |-----------------------------|-------------------------------------------------|
-/// | title, frame, on-screen     | `SCShareableContent`                            |
+/// | title, frame, on-screen     | `CGWindowListCopyWindowInfo`                    |
 /// | which Space it lives on     | CGS per-Space enumeration                       |
 /// | raise / close / minimise    | Accessibility, resolved lazily at action time   |
 ///
