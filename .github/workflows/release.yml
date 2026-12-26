@@ -54,17 +54,17 @@ jobs:
           echo "${XCODEGEN_SHA256}  /tmp/xcodegen.zip" | shasum -a 256 -c -
           rm -rf /tmp/xcodegen
           unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
-          # Archive layout is either a bare binary or a folder containing it.
+          # Keep the full archive tree so sibling share/xcodegen SettingPresets remain intact.
           bin=$(find /tmp/xcodegen -type f -name xcodegen | head -1)
           if [ -z "$bin" ]; then
             echo "xcodegen binary not found in release archive"
             find /tmp/xcodegen -maxdepth 3 -print
             exit 1
           fi
-          mkdir -p "$HOME/.local/bin"
-          install -m 755 "$bin" "$HOME/.local/bin/xcodegen"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/xcodegen" --version
+          chmod 755 "$bin"
+          bin_dir=$(dirname "$bin")
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin" --version
 
       - name: Run unit tests
         run: |
@@ -73,6 +73,7 @@ jobs:
             -project HyperDock.xcodeproj \
             -scheme HyperDock \
             -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
             -derivedDataPath .build/DerivedData \
             -only-testing:HyperDockTests
 

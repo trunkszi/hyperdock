@@ -94,3 +94,14 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: HyperDock
+
+schemes:
+  HyperDock:
+    build:
+      targets:
+        HyperDock: all
+        HyperDockTests: [test]
+    test:
+      config: Debug
+      targets:
+        - HyperDockTests
