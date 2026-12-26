@@ -6,6 +6,8 @@ ROOT="$PWD"
 INSTALL_DIR="/Applications"
 APP="$INSTALL_DIR/HyperDock.app"
 CONFIG="${CONFIG:-Debug}"
+# shellcheck source=scripts/signing-lib.sh
+. "$ROOT/scripts/signing-lib.sh"
 
 echo "==> Generating Xcode project"
 xcodegen generate --quiet
@@ -33,39 +35,38 @@ if [ ! -d "$BUILT" ]; then
 fi
 
 if [ "$CONFIG" = "Release" ]; then
-  RELEASE_EXECUTABLE="$BUILT/Contents/MacOS/HyperDock"
-  if find "$BUILT/Contents/MacOS" -maxdepth 1 -type f \
-      \( -name '*.debug.dylib' -o -name '__preview.dylib' \) | grep -q .; then
-    echo "==> REFUSING: Release contains Xcode debug/preview dylibs"
+  CONTAMINATION="$(release_contamination "$BUILT")"
+  if [ -n "$CONTAMINATION" ]; then
+    echo "==> REFUSING: Release contains debug dylibs or coverage instrumentation"
+    printf '%s\n' "$CONTAMINATION" | head -5 | sed 's/^/    /'
     exit 1
   fi
-  if otool -l "$RELEASE_EXECUTABLE" | grep -Eq '__llvm_(prf|cov)' \
-      || nm -a "$RELEASE_EXECUTABLE" 2>/dev/null | grep -Eq '___llvm_(profile|cov)'; then
-    echo "==> REFUSING: Release executable contains LLVM coverage instrumentation"
-    exit 1
-  fi
+fi
+
+# Signed before it is installed, so a signing failure leaves the working copy in place.
+STAGED="$ROOT/.build/stage/HyperDock.app"
+rm -rf "$ROOT/.build/stage"
+mkdir -p "$ROOT/.build/stage"
+cp -R "$BUILT" "$STAGED"
+
+IDENTITIES=""
+if [ -f "$SIGN_KEYCHAIN" ]; then
+  IDENTITIES="$(security find-identity "$SIGN_KEYCHAIN" 2>/dev/null || true)"
+fi
+if [[ "$IDENTITIES" == *"$SIGN_IDENTITY"* ]]; then
+  echo "==> Signing as '$SIGN_IDENTITY'"
+  unlock_signing_keychain
+  sign_bundle "$STAGED" "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN"
+else
+  echo "==> Signing (ad-hoc — run scripts/setup-signing.sh to stop losing permissions on rebuild)"
+  sign_bundle "$STAGED" -
 fi
 
 echo "==> Installing to $APP"
 mkdir -p "$INSTALL_DIR"
 pkill -x HyperDock 2>/dev/null || true
 rm -rf "$APP"
-cp -R "$BUILT" "$APP"
-
-SIGN_IDENTITY="HyperDock Local Signing"
-SIGN_KEYCHAIN="$HOME/Library/Keychains/hyperdock-signing.keychain-db"
-
-if [ -f "$SIGN_KEYCHAIN" ] && security find-identity "$SIGN_KEYCHAIN" 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
-  echo "==> Signing as '$SIGN_IDENTITY'"
-  codesign --force --deep --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" \
-    --entitlements Sources/HyperDock/Resources/HyperDock.entitlements \
-    --options runtime "$APP" 2>&1 | grep -v "replacing existing signature" || true
-else
-  echo "==> Signing (ad-hoc — run scripts/setup-signing.sh to stop losing permissions on rebuild)"
-  codesign --force --deep --sign - \
-    --entitlements Sources/HyperDock/Resources/HyperDock.entitlements \
-    --options runtime "$APP" 2>&1 | grep -v "replacing existing signature" || true
-fi
+mv "$STAGED" "$APP"
 
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
   -f "$APP" 2>/dev/null || true

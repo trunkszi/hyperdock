@@ -39,7 +39,7 @@ enum LoginItem {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            NSLog("HyperDock: could not \(enabled ? "register" : "unregister") login item: \(error)")
+            Log.permissions.error("could not \(enabled ? "register" : "unregister", privacy: .public) the login item: \(error, privacy: .public)")
         }
     }
 }

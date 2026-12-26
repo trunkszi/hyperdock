@@ -41,8 +41,6 @@ actor ThumbnailEngine {
 
     // MARK: - Public API
 
-    func cached(_ id: CGWindowID) -> Thumbnail? { cache[id] }
-
     /// Captures thumbnails for `windows`, four at a time, delivering each through
     /// `onReady` as soon as it lands so tiles fill in progressively rather than the
     /// bubble waiting on the slowest one.
@@ -143,7 +141,11 @@ actor ThumbnailEngine {
         }
     }
 
-    /// Drops cached images for windows that no longer exist.
+    /// Drops every cached image except those of `live`.
+    ///
+    /// Called with one application's windows, so the images of the others go too. That is
+    /// what keeps the footprint to the bubble being shown: the cache is only a fallback for
+    /// a capture that fails while a window is on display.
     func prune(keeping live: Set<CGWindowID>) {
         cache = cache.filter { live.contains($0.key) }
     }

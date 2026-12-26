@@ -294,7 +294,10 @@ nonisolated enum WindowTapPolicy {
                                  now: TimeInterval) -> WindowTapDecision {
         var decision = dockClick(event, state: state)
 
-        if !decision.swallow, let mode = dragMode(for: event.flags, state.preferences) {
+        // Only where there is no Dock icon. The drag's modifiers are the user's to choose
+        // and may be ones the Dock gives its own meaning to, and a press reported as left
+        // to the Dock must then actually reach it.
+        if decision.actions.isEmpty, let mode = dragMode(for: event.flags, state.preferences) {
             let gesture = WindowTapGesture(serial: state.lastGestureSerial &+ 1,
                                            mode: mode, origin: event.location,
                                            startedAt: now, lastEventAt: now)
@@ -449,6 +452,12 @@ nonisolated enum WindowTapPolicy {
 
         guard state.preferences.scrollTitlebarEnabled,
               event.scrollX != 0 || event.scrollY != 0 else { return .pass }
+
+        // Coasting outlives the throttle below, and by then the pointer may be over another
+        // window. It follows the flick it came from and never starts anything.
+        guard !event.isMomentum else {
+            return WindowTapDecision(swallow: state.scrollingOverTitleBar)
+        }
 
         // The tail of a gesture already acted on, or the window would snap repeatedly from
         // one flick; and events arriving while a hit test is out, which must not each

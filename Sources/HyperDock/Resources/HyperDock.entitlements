@@ -11,11 +11,9 @@
 	<false/>
 
 	<!--
-	  Hardened runtime is ON (project setting) and does not interfere with
-	  Accessibility or ScreenCaptureKit. These exceptions allow the dynamic
-	  resolution of the CoreGraphics CGS/SkyLight symbols we bind via dlsym.
+	  Hardened runtime is ON with no exceptions. The CGS/SkyLight symbols bound via
+	  dlsym live in Apple platform binaries, which library validation always admits.
+	  Disabling it would let any dylib run with this app's Accessibility grant.
 	-->
-	<key>com.apple.security.cs.disable-library-validation</key>
-	<true/>
 </dict>
 </plist>

@@ -17,15 +17,15 @@ struct AdvancedPane: View {
             Section {
                 LabeledContent("Hide previews after") {
                     NumberField(value: $preferences.previewDeactivationDelay,
-                                range: 0...5000, unit: "ms")
+                                range: Preferences.Range.delay, unit: "ms")
                 }
                 LabeledContent("First full size preview") {
                     NumberField(value: $preferences.fullSizePreviewDelayFirst,
-                                range: 0...5000, unit: "ms")
+                                range: Preferences.Range.delay, unit: "ms")
                 }
                 LabeledContent("Later full size previews") {
                     NumberField(value: $preferences.fullSizePreviewDelaySubsequent,
-                                range: 0...5000, unit: "ms")
+                                range: Preferences.Range.delay, unit: "ms")
                 }
             } header: { Text("Timing") } footer: {
                 Text("The first full size preview waits longer so it does not flash up while the pointer is merely crossing the previews. Once you are scanning, later ones come faster.")
@@ -41,7 +41,8 @@ struct AdvancedPane: View {
                     Text("Keep thumbnails live while open")
                 }
                 LabeledContent("Refresh every") {
-                    DecimalField(value: $preferences.refreshThumbnailsInterval, unit: "s")
+                    DecimalField(value: $preferences.refreshThumbnailsInterval,
+                                 range: Preferences.Range.refreshInterval, unit: "s")
                 }
                 .disabled(!preferences.refreshThumbnailsEnabled)
             } header: { Text("Thumbnails") } footer: {

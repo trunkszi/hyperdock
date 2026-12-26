@@ -17,12 +17,16 @@ struct HyperDockApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusController: StatusItemController?
     private var panelController: PreviewPanelController?
-    private var dockWatcher: DockWatcher?
-    private var windowManager: WindowManager?
+    /// Non-nil exactly when the app was composed. Every other delegate callback checks it,
+    /// because what was never set up must not be torn down either.
+    private var services: ServiceCoordinator?
     private let observers = NotificationObserverBag()
-    private var servicesStarted = false
+
+    var isComposed: Bool { services != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !AppRuntime.isHostingUnitTests else { return }
+
         // Bound every Accessibility request for the lifetime of the process before any
         // AX call can be made. Only the system-wide element sets a real process default,
         // and it applies retroactively, so this one call covers everything.
@@ -37,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Permissions.shared.refresh()
         DockTweaks.migrateLegacyOwnershipIfNeeded(existingInstallation: existingInstallation)
         SystemTiling.migrateLegacyOwnershipIfNeeded(existingInstallation: existingInstallation)
+        BorrowedHotKeys.shared.giveBackAll()
 
         statusController = StatusItemController()
         DockTweaks.apply()
@@ -44,12 +49,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panels = PreviewPanelController()
         panelController = panels
         let manager = WindowManager()
-        windowManager = manager
         manager.availabilityHandler = { [weak self] available in
             self?.managerAvailabilityChanged(available)
         }
         let watcher = DockWatcher(panelController: panels, windowManager: manager)
-        dockWatcher = watcher
+        services = ServiceCoordinator([watcher, manager])
 
         let permissionObserver = NotificationCenter.default.addObserver(
             forName: Permissions.accessibilityDidChange,
@@ -69,11 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Accessibility alone is enough to run: it is what reads the Dock and controls
         // windows. Screen Recording only adds thumbnails and window titles, so its
         // absence degrades the bubble rather than disabling the feature.
-        if Permissions.shared.hasAccessibility {
-            startAuthorizedServices()
-        } else {
-            SystemTiling.setManagerAvailable(false)
-        }
+        reconcileAuthorization()
 
         Permissions.shared.beginWatching()
 
@@ -87,44 +87,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startAuthorizedServices() {
-        guard Permissions.shared.hasAccessibility, !servicesStarted,
-              let dockWatcher, let windowManager else { return }
-        dockWatcher.start()
-        windowManager.start()
-    }
-
     /// Follows the event tap itself rather than `start()`'s answer: the window manager
     /// retries on its own, so the tap can appear or vanish long after that call returned.
     private func managerAvailabilityChanged(_ available: Bool) {
-        servicesStarted = available
         SystemTiling.setManagerAvailable(available)
         guard available else { return }
         Task { await WindowIndex.shared.startTracking() }
     }
 
     private func reconcileAuthorization() {
-        if Permissions.shared.hasAccessibility {
-            startAuthorizedServices()
-        } else {
-            dockWatcher?.stop()
-            windowManager?.stop()
-            servicesStarted = false
-            SystemTiling.setManagerAvailable(false)
-        }
+        let isAuthorized = Permissions.shared.hasAccessibility
+        services?.reconcile(isAuthorized: isAuthorized)
+        // Granted, the manager reports for itself once its tap is really there.
+        if !isAuthorized { SystemTiling.setManagerAvailable(false) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard let services else { return }
         observers.removeAll()
-        dockWatcher?.stop()
-        windowManager?.stop()
-        servicesStarted = false
+        services.reconcile(isAuthorized: false)
         Permissions.shared.stopWatching()
+        BorrowedHotKeys.shared.giveBackAll()
         DockTweaks.restore()
         SystemTiling.setManagerAvailable(false)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        guard isComposed else { return }
         // Returning from System Settings refreshes both grants immediately; the slow
         // background permission check remains the fallback for an accessory app that
         // does not receive activation.
@@ -143,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// launching an already-running agent app is looking for its interface.
     func applicationShouldHandleReopen(_ sender: NSApplication,
                                        hasVisibleWindows: Bool) -> Bool {
+        guard isComposed else { return false }
         statusController?.showMenuBarIcon()
         if !hasVisibleWindows {
             SettingsWindowController.shared.show(selecting: .general)

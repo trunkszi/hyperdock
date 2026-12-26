@@ -119,8 +119,8 @@ enum SystemTiling {
         captureOriginalValuesIfNeeded(from: defaults, snapshotStore: .standard)
 
         for key in keys {
-            let current = defaults.object(forKey: key) as? Bool
-            guard current != false else { continue }
+            guard defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
+            else { continue }
             defaults.set(false, forKey: key)
         }
     }
@@ -130,8 +130,9 @@ enum SystemTiling {
         guard snapshotStore.data(forKey: snapshotKey) == nil else { return }
         var original: [String: Bool] = [:]
         for key in keys {
-            if let value = defaults.object(forKey: key) as? Bool {
-                original[key] = value
+            // `bool(forKey:)`, because `defaults write` without `-bool` stores text.
+            if defaults.object(forKey: key) != nil {
+                original[key] = defaults.bool(forKey: key)
             }
         }
         if let data = try? JSONEncoder().encode(original) {

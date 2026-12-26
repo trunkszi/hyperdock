@@ -179,15 +179,6 @@ nonisolated final class AXCore: @unchecked Sendable {
         var isApplication: Bool { subrole == "AXApplicationDockItem" }
     }
 
-    /// Reads every Dock tile.
-    ///
-    /// The Dock's own `CGWindow` bounds is the whole display, not the Dock strip, so
-    /// geometry can only come from this AX tree. Usefully, AX keeps reporting tile
-    /// frames while the Dock is hidden and updates them live during the slide-in
-    /// animation — which is what keeps the bubble's pointer aimed at a moving icon.
-    ///
-    /// Tile positions shift with magnification, tile size, orientation and Dock
-    /// repopulation, so this is called fresh on every hover rather than cached.
     /// Presses "Desktop N" in Mission Control's Spaces Bar.
     ///
     /// Only meaningful while Mission Control is presented — the buttons exist in the
@@ -216,14 +207,10 @@ nonisolated final class AXCore: @unchecked Sendable {
                 else { continue }
 
                 if let displayFrame {
-                    var origin = CGPoint.zero
-                    if let raw = Self.value(element, kAXPositionAttribute),
-                       let value = Self.checkedValue(raw) {
-                        AXValueGetValue(value, .cgPoint, &origin)
-                    }
                     // The bar hangs partly above the screen edge while collapsed, so
                     // only the x axis is meaningful for "which display".
-                    guard origin.x >= displayFrame.minX, origin.x < displayFrame.maxX
+                    guard let origin = Self.frame(of: element)?.origin,
+                          origin.x >= displayFrame.minX, origin.x < displayFrame.maxX
                     else { continue }
                 }
                 return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
@@ -232,6 +219,15 @@ nonisolated final class AXCore: @unchecked Sendable {
         }
     }
 
+    /// Reads every Dock tile.
+    ///
+    /// The Dock's own `CGWindow` bounds is the whole display, not the Dock strip, so
+    /// geometry can only come from this AX tree. Usefully, AX keeps reporting tile
+    /// frames while the Dock is hidden and updates them live during the slide-in
+    /// animation — which is what keeps the bubble's pointer aimed at a moving icon.
+    ///
+    /// Tile positions shift with magnification, tile size, orientation and Dock
+    /// repopulation, so this is called fresh on every hover rather than cached.
     func dockTiles() async -> [DockTile] {
         await perform {
             guard let dock = NSRunningApplication
@@ -250,23 +246,12 @@ nonisolated final class AXCore: @unchecked Sendable {
             else { return [] }
 
             return tiles.compactMap { tile -> DockTile? in
-                guard let subrole = Self.value(tile, kAXSubroleAttribute) as? String else {
-                    return nil
-                }
-                var origin = CGPoint.zero
-                var size = CGSize.zero
-                if let raw = Self.value(tile, kAXPositionAttribute),
-                   let value = Self.checkedValue(raw) {
-                    AXValueGetValue(value, .cgPoint, &origin)
-                }
-                if let raw = Self.value(tile, kAXSizeAttribute),
-                   let value = Self.checkedValue(raw) {
-                    AXValueGetValue(value, .cgSize, &size)
-                }
+                guard let subrole = Self.value(tile, kAXSubroleAttribute) as? String,
+                      let frame = Self.frame(of: tile) else { return nil }
                 return DockTile(
                     title: Self.value(tile, kAXTitleAttribute) as? String ?? "",
                     subrole: subrole,
-                    frame: CGRect(origin: origin, size: size),
+                    frame: frame,
                     bundleURL: Self.value(tile, kAXURLAttribute) as? URL,
                     isRunning: Self.value(tile, "AXIsApplicationRunning") as? Bool ?? false
                 )
@@ -276,18 +261,6 @@ nonisolated final class AXCore: @unchecked Sendable {
 
     // MARK: - Window control
 
-    /// Brings a window forward and activates its application.
-    ///
-    /// `kAXFocusedAttribute` proved non-settable on every window tested, so focus is
-    /// established with `AXRaise` plus an explicit activation rather than by setting
-    /// that attribute. Crossing to the window's Space happens implicitly.
-    /// Brings a window forward, retrying while its Space finishes switching.
-    ///
-    /// `kAXWindowsAttribute` is filtered to the current Space, so a window that lives
-    /// elsewhere has no reachable element *until the display is showing that Space*.
-    /// Callers switch the Space first; this then polls briefly because the switch is
-    /// animated and the window does not become enumerable the instant it is requested.
-    @discardableResult
     /// Marks a window as its application's main window, without raising anything.
     ///
     /// Exists for the space-switch path: when an application is activated, the Dock
@@ -301,6 +274,18 @@ nonisolated final class AXCore: @unchecked Sendable {
         }
     }
 
+    /// Brings a window forward and activates its application, retrying while its Space
+    /// finishes switching.
+    ///
+    /// `kAXFocusedAttribute` proved non-settable on every window tested, so focus is
+    /// established with `AXRaise` plus an explicit activation rather than by setting
+    /// that attribute.
+    ///
+    /// `kAXWindowsAttribute` is filtered to the current Space, so a window that lives
+    /// elsewhere has no reachable element *until the display is showing that Space*.
+    /// Callers switch the Space first; this then polls briefly because the switch is
+    /// animated and the window does not become enumerable the instant it is requested.
+    @discardableResult
     func raise(window id: CGWindowID, pid: pid_t, attempts: Int = 12,
                fallbackActivate: Bool = true) async -> Bool {
         for attempt in 0..<max(1, attempts) {
@@ -419,7 +404,6 @@ nonisolated final class AXCore: @unchecked Sendable {
         return false
     }
 
-    /// Presses a window's close button.
     /// Presses a window's close button, retrying while its Space settles.
     ///
     /// Like ``raise(window:pid:attempts:)``, this has to poll: `kAXWindowsAttribute` is
@@ -501,7 +485,6 @@ nonisolated final class AXCore: @unchecked Sendable {
         }
     }
 
-    /// Minimises or restores a window.
     /// Minimises or restores a window, retrying while the window server is busy.
     ///
     /// The retry is what makes "restore all windows" restore more than one of them.
@@ -572,17 +555,8 @@ nonisolated final class AXCore: @unchecked Sendable {
             }
             self.remember(element, id: windowID, pid: pid)
 
-            var origin = CGPoint.zero
-            var size = CGSize.zero
-            if let raw = Self.value(element, kAXPositionAttribute),
-               let value = Self.checkedValue(raw) {
-                AXValueGetValue(value, .cgPoint, &origin)
-            }
-            if let raw = Self.value(element, kAXSizeAttribute),
-               let value = Self.checkedValue(raw) {
-                AXValueGetValue(value, .cgSize, &size)
-            }
-            return HitWindow(id: windowID, pid: pid, frame: CGRect(origin: origin, size: size))
+            guard let frame = Self.frame(of: element) else { return nil }
+            return HitWindow(id: windowID, pid: pid, frame: frame)
         }
     }
 
@@ -637,18 +611,8 @@ nonisolated final class AXCore: @unchecked Sendable {
 
             self.remember(element, id: windowID, pid: pid)
 
-            var origin = CGPoint.zero
-            var size = CGSize.zero
-            if let raw = Self.value(element, kAXPositionAttribute),
-               let value = Self.checkedValue(raw) {
-                AXValueGetValue(value, .cgPoint, &origin)
-            }
-            if let raw = Self.value(element, kAXSizeAttribute),
-               let value = Self.checkedValue(raw) {
-                AXValueGetValue(value, .cgSize, &size)
-            }
-
-            return HitWindow(id: windowID, pid: pid, frame: CGRect(origin: origin, size: size))
+            guard let frame = Self.frame(of: element) else { return nil }
+            return HitWindow(id: windowID, pid: pid, frame: frame)
         }
     }
 
@@ -657,7 +621,8 @@ nonisolated final class AXCore: @unchecked Sendable {
     /// Returns the frame the window actually ended up with, which is not always the one
     /// asked for: setting `kAXSizeAttribute` is advisory and applications clamp it —
     /// measured here, a request for 50×20 produced 87×33. Callers that care must use the
-    /// returned value rather than assume.
+    /// returned value rather than assume. Nil when the window could not be found, or its
+    /// frame not read back — an unknown frame, never an empty one.
     @discardableResult
     func setFrame(_ frame: CGRect, window id: CGWindowID, pid: pid_t) async -> CGRect? {
         await perform {
@@ -730,28 +695,11 @@ nonisolated final class AXCore: @unchecked Sendable {
             AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
         }
 
-        // Read back what was actually applied.
-        var appliedOrigin = CGPoint.zero
-        var appliedSize = CGSize.zero
-        if let raw = Self.value(element, kAXPositionAttribute),
-           let value = Self.checkedValue(raw) {
-            AXValueGetValue(value, .cgPoint, &appliedOrigin)
-        }
-        if let raw = Self.value(element, kAXSizeAttribute),
-           let value = Self.checkedValue(raw) {
-            AXValueGetValue(value, .cgSize, &appliedSize)
-        }
-        return CGRect(origin: appliedOrigin, size: appliedSize)
+        return Self.frame(of: element)
     }
 
     // MARK: - Internals
 
-    /// Finds the `AXUIElement` for a `CGWindowID`. Must be called on `queue`.
-    ///
-    /// `kAXWindowsAttribute` is filtered to the *current* Space — it returns success
-    /// with an empty array for an application whose windows all live elsewhere — so this
-    /// resolves to `nil` for off-Space windows, and every caller treats that as "cannot
-    /// control this one right now".
     /// Resolves a window by hit-testing the middle of where the window server says it is.
     ///
     /// The fallback for when `kAXWindowsAttribute` does not list a window that plainly
@@ -795,6 +743,12 @@ nonisolated final class AXCore: @unchecked Sendable {
         return element
     }
 
+    /// Finds the `AXUIElement` for a `CGWindowID`. Must be called on `queue`.
+    ///
+    /// `kAXWindowsAttribute` is filtered to the *current* Space — it returns success
+    /// with an empty array for an application whose windows all live elsewhere — so this
+    /// resolves to `nil` for off-Space windows, and every caller treats that as "cannot
+    /// control this one right now".
     private nonisolated func findWindow(id: CGWindowID, pid: pid_t) -> AXUIElement? {
         // A remembered element first — see `windowElements` for why the list below cannot
         // be relied on. Re-reading the id off the element confirms it is still the window
@@ -815,6 +769,27 @@ nonisolated final class AXCore: @unchecked Sendable {
             }
         // The list is not an index that can be trusted, so a miss is not an answer.
         return listed ?? resolveByHitTest(id: id, pid: pid)
+    }
+
+    /// An element's frame in top-left-origin coordinates, or nil when either half could not
+    /// be read.
+    private nonisolated static func frame(of element: AXUIElement) -> CGRect? {
+        frame(position: value(element, kAXPositionAttribute),
+              size: value(element, kAXSizeAttribute))
+    }
+
+    /// Nil rather than zero for anything missing. Reads time out routinely, and a zero
+    /// rectangle is a plausible-looking answer: callers corrected windows towards it,
+    /// started drags from it and unioned it into the Dock's hover strip.
+    nonisolated static func frame(position: CFTypeRef?, size: CFTypeRef?) -> CGRect? {
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        guard let position = position.flatMap(checkedValue),
+              let size = size.flatMap(checkedValue),
+              AXValueGetValue(position, .cgPoint, &origin),
+              AXValueGetValue(size, .cgSize, &extent)
+        else { return nil }
+        return CGRect(origin: origin, size: extent)
     }
 
     /// The single choke point for reading an attribute. Returns `nil` on any error,

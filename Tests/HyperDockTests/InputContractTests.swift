@@ -40,10 +40,14 @@ import Testing
                                               resizeEnabled: false, resizeModifiers: move))
 }
 
-@Test func activationDelayIsBoundedInsteadOfOverflowing() {
-    #expect(DockWatcher.activationDelay(milliseconds: 70) == .milliseconds(70))
-    #expect(DockWatcher.activationDelay(milliseconds: -5) == .zero)
-    #expect(DockWatcher.activationDelay(milliseconds: .max) == .milliseconds(5000))
+@Test func storedNumbersAreHeldToTheRangesTheSettingsOffer() {
+    #expect(70.clamped(to: Preferences.Range.delay) == 70)
+    #expect((-5).clamped(to: Preferences.Range.delay) == 0)
+    // Converted to nanoseconds unbounded, this trapped.
+    #expect(Duration.milliseconds(Int.max.clamped(to: Preferences.Range.delay)) == .seconds(5))
+    #expect(Double.infinity.clamped(to: Preferences.Range.refreshInterval) == 10)
+    #expect(Double.nan.clamped(to: Preferences.Range.refreshInterval) == 0.2)
+    #expect(0.0.clamped(to: Preferences.Range.refreshInterval) == 0.2)
 }
 
 @Test func everySelectableModifierRoundTripsThroughEventFlags() {
@@ -373,4 +377,114 @@ private func decide(_ event: WindowTapEvent, _ state: WindowTapSnapshot,
     state.clearInput()
     #expect(state.current.gesture == nil)
     #expect(state.current.lastGestureSerial == 8)
+}
+
+@Test func aPressLeftToTheDockIsNotAlsoTakenAsADrag() {
+    var state = tapSnapshot()
+    let icon = CGRect(x: 100, y: 900, width: 50, height: 50)
+    state.interface.dockStrip = CGRect(x: 0, y: 850, width: 1000, height: 150)
+    state.interface.dockTargets = [.init(frame: icon,
+                                         bundleURL: URL(fileURLWithPath: "/Applications/A.app"),
+                                         bundleIdentifier: "a")]
+    let onIcon = decide(.init(type: .leftMouseDown, location: CGPoint(x: 120, y: 920),
+                              flags: moveFlags), state)
+    #expect(onIcon == WindowTapDecision(swallow: false, actions: [.dockItemClicked]))
+
+    // Beside the icons the combination still means what it means everywhere else.
+    let beside = decide(.init(type: .leftMouseDown, location: CGPoint(x: 500, y: 920),
+                              flags: moveFlags), state)
+    #expect(beside.swallow)
+}
+
+@Test func aCoastingScrollNeverSnapsAWindow() {
+    var state = tapSnapshot()
+    state.preferences.scrollTitlebarEnabled = true
+    state.lastTitleBarScrollAt = 100
+    // Well past the throttle, where coasting used to count as a new flick.
+    let coasting = WindowTapEvent(type: .scrollWheel, scrollY: 3, isMomentum: true)
+    #expect(decide(coasting, state, now: 101) == .pass)
+    state.scrollingOverTitleBar = true
+    #expect(decide(coasting, state, now: 101) == WindowTapDecision(swallow: true))
+    #expect(!decide(.init(type: .scrollWheel, scrollY: 3), state, now: 101).actions.isEmpty)
+}
+
+// MARK: - Frame writer
+
+private final class WriteLog {
+    var frames: [CGRect] = []
+    /// The narrowest the pretend application lets itself become.
+    var minimumWidth: CGFloat = 0
+    let gate = Gate()
+
+    func write(_ frame: CGRect) async -> CGRect? {
+        frames.append(frame)
+        await gate.wait()
+        var applied = frame
+        applied.size.width = max(minimumWidth, frame.width)
+        return applied
+    }
+}
+
+@Test func theFrameTheUserLetGoAtIsAlwaysWritten() async {
+    let log = WriteLog()
+    let writer = WindowFrameWriter { frame, _, _ in await log.write(frame) }
+    for x in 0..<4 {
+        writer.enqueue(.init(frame: CGRect(x: x, y: 0, width: 200, height: 100), window: 1, pid: 1))
+        if x == 0 { await settle() }
+    }
+    log.gate.open()
+    await settle()
+    #expect(log.frames.map(\.minX) == [0, 3])
+}
+
+@Test func anAbandonedDragWritesNothingMore() async {
+    let log = WriteLog()
+    let writer = WindowFrameWriter { frame, _, _ in await log.write(frame) }
+    writer.enqueue(.init(frame: CGRect(x: 0, y: 0, width: 200, height: 100), window: 1, pid: 1))
+    await settle()
+    writer.enqueue(.init(frame: CGRect(x: 9, y: 0, width: 200, height: 100), window: 1, pid: 1))
+    writer.discard()
+    log.gate.open()
+    await settle()
+    #expect(log.frames.map(\.minX) == [0])
+}
+
+@Test func aResizeRefusedByTheApplicationKeepsTheHeldEdge() async {
+    let log = WriteLog()
+    log.minimumWidth = 300
+    log.gate.open()
+    let writer = WindowFrameWriter { frame, _, _ in await log.write(frame) }
+    writer.enqueue(.init(frame: CGRect(x: 700, y: 0, width: 200, height: 100),
+                         anchor: .init(maxX: 900), window: 1, pid: 1))
+    await settle()
+    #expect(log.frames.last == CGRect(x: 600, y: 0, width: 300, height: 100))
+}
+
+// MARK: - Tap thread
+
+@Test func theTapThreadSleepsWithoutATapAndReleasesItsOwnerWhenDone() async throws {
+    final class Owner {}
+    weak var released: Owner?
+    var thread: TapThread?
+    do {
+        let owner = Owner()
+        released = owner
+        thread = TapThread(owner: owner)
+    }
+    thread?.start()
+    let loop = try #require(thread?.waitUntilReady())
+    #expect(await waitUntil(timeout: .seconds(2)) { CFRunLoopIsWaiting(loop) })
+    // Asleep, not merely caught between two turns of a spin.
+    var samples = 0
+    for _ in 0..<20 {
+        try await Task.sleep(for: .milliseconds(2))
+        if CFRunLoopIsWaiting(loop) { samples += 1 }
+    }
+    #expect(samples == 20)
+    #expect(released != nil)
+
+    thread?.finish()
+    #expect(await waitUntil(timeout: .seconds(2)) { thread?.isFinished == true })
+    thread = nil
+    #expect(await waitUntil(timeout: .seconds(2)) { released == nil })
 }

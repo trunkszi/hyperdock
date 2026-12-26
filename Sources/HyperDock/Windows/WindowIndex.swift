@@ -104,7 +104,7 @@ actor WindowIndex {
     /// screen, so the ghost check below has nothing to be suspicious about and the card
     /// the user just dismissed comes straight back. Recording the id at the moment the
     /// close is confirmed closes that window of time.
-    private var closedIDs: [CGWindowID: Date] = [:]
+    private var closedIDs: [CGWindowID: TimeInterval] = [:]
 
     /// How long a closed id is believed unconditionally.
     ///
@@ -191,7 +191,7 @@ actor WindowIndex {
            let oldest = closedIDs.min(by: { $0.value < $1.value })?.key {
             closedIDs.removeValue(forKey: oldest)
         }
-        closedIDs[id] = Date()
+        closedIDs[id] = ProcessInfo.processInfo.systemUptime
     }
 
     // MARK: - Queries
@@ -220,7 +220,7 @@ actor WindowIndex {
         // after the close that this cannot be the server still catching up, is a new
         // window wearing an old number — so stop treating it as closed.
         if !closedIDs.isEmpty {
-            let cutoff = Date().addingTimeInterval(-closedIDGrace)
+            let cutoff = ProcessInfo.processInfo.systemUptime - closedIDGrace
             for entry in raw where (entry[kCGWindowIsOnscreen as String] as? Bool) == true {
                 guard let id = entry[kCGWindowNumber as String] as? CGWindowID,
                       let closedAt = closedIDs[id], closedAt < cutoff else { continue }
@@ -471,6 +471,14 @@ nonisolated struct WindowQueryOptions: Sendable {
     let includePalettes: Bool
     let order: WindowOrder
     let currentSpaceFirst: Bool
+
+    /// Every window an action on the whole application may concern.
+    ///
+    /// Not `current()`: what the user wants *shown* in previews has no bearing on what
+    /// "show all windows" should restore.
+    static let forActions = WindowQueryOptions(
+        includeAllSpaces: true, includeMinimizedAndHidden: true, includePalettes: false,
+        order: .creationTime, currentSpaceFirst: false)
 
     @MainActor
     static func current() -> WindowQueryOptions {

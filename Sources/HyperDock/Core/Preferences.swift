@@ -120,6 +120,22 @@ final class Preferences {
         return read()
     }
 
+    /// The ranges the settings panes offer.
+    ///
+    /// Applied on read as well as on write: `defaults write` bypasses the panes, and some
+    /// of these end up in conversions that trap on a value far enough out — a crash on the
+    /// first hover of every launch.
+    nonisolated enum Range {
+        static let delay = 0...5000
+        static let previewsPerRow = 1...20
+        static let distanceFromDock = 0...400
+        static let bubbleSize = 0.0...1.0
+        static let snapDelay = 0.0...10.0
+        static let refreshInterval = 0.2...10.0
+        static let gridCount = 0...12
+        static let gridGap = 0...80
+    }
+
     // MARK: General
 
     var windowPreviewsEnabled: Bool {
@@ -129,8 +145,8 @@ final class Preferences {
 
     /// Milliseconds the pointer must rest on a Dock tile before the bubble appears.
     var activationDelay: Int {
-        get { observed { int("activationDelay", default: 70) } }
-        set { write(newValue, "activationDelay") }
+        get { observed { int("activationDelay", default: 70, in: Range.delay) } }
+        set { write(newValue.clamped(to: Range.delay), "activationDelay") }
     }
 
     var includeWindowsFromAllSpaces: Bool {
@@ -166,15 +182,15 @@ final class Preferences {
 
     /// Milliseconds before the first full-size preview appears in a bubble.
     var fullSizePreviewDelayFirst: Int {
-        get { observed { int("fullSizePreviewDelayFirst", default: 500) } }
-        set { write(newValue, "fullSizePreviewDelayFirst") }
+        get { observed { int("fullSizePreviewDelayFirst", default: 500, in: Range.delay) } }
+        set { write(newValue.clamped(to: Range.delay), "fullSizePreviewDelayFirst") }
     }
 
     /// Milliseconds before subsequent full-size previews appear, once the user is
     /// already scanning across a bubble.
     var fullSizePreviewDelaySubsequent: Int {
-        get { observed { int("fullSizePreviewDelaySubsequent", default: 200) } }
-        set { write(newValue, "fullSizePreviewDelaySubsequent") }
+        get { observed { int("fullSizePreviewDelaySubsequent", default: 200, in: Range.delay) } }
+        set { write(newValue.clamped(to: Range.delay), "fullSizePreviewDelaySubsequent") }
     }
 
     var hideWhenDockItemClicked: Bool {
@@ -216,19 +232,19 @@ final class Preferences {
 
     /// Gap in points between the Dock and the bottom of the bubble.
     var distanceFromDock: Int {
-        get { observed { int("distanceFromDock", default: 0) } }
-        set { write(newValue, "distanceFromDock") }
+        get { observed { int("distanceFromDock", default: 0, in: Range.distanceFromDock) } }
+        set { write(newValue.clamped(to: Range.distanceFromDock), "distanceFromDock") }
     }
 
     /// Relative bubble scale, 0…1, mapped to a thumbnail width range.
     var bubbleSize: Double {
-        get { observed { double("bubbleSize", default: 0.35) } }
-        set { write(newValue, "bubbleSize") }
+        get { observed { double("bubbleSize", default: 0.35, in: Range.bubbleSize) } }
+        set { write(newValue.clamped(to: Range.bubbleSize), "bubbleSize") }
     }
 
     var previewsPerRow: Int {
-        get { observed { int("previewsPerRow", default: 5) } }
-        set { write(max(1, newValue), "previewsPerRow") }
+        get { observed { int("previewsPerRow", default: 5, in: Range.previewsPerRow) } }
+        set { write(newValue.clamped(to: Range.previewsPerRow), "previewsPerRow") }
     }
 
     var popupAnimation: PopupAnimation {
@@ -259,16 +275,16 @@ final class Preferences {
     }
 
     var snapDelayNearBorder: Double {
-        get { observed { double("snapDelayNearBorder", default: 0.5) } }
-        set { write(newValue, "snapDelayNearBorder") }
+        get { observed { double("snapDelayNearBorder", default: 0.5, in: Range.snapDelay) } }
+        set { write(newValue.clamped(to: Range.snapDelay), "snapDelayNearBorder") }
     }
 
     var snapDelayExactBorder: Double {
-        get { observed { double("snapDelayExactBorder", default: 0) } }
-        set { write(newValue, "snapDelayExactBorder") }
+        get { observed { double("snapDelayExactBorder", default: 0, in: Range.snapDelay) } }
+        set { write(newValue.clamped(to: Range.snapDelay), "snapDelayExactBorder") }
     }
 
-    /// Scrolling on a window's title bar snaps it, or moves it between Spaces.
+    /// Scrolling on a window's title bar snaps it.
     var scrollTitlebarEnabled: Bool {
         get { observed { bool("scrollTitlebarEnabled", default: false) } }
         set { write(newValue, "scrollTitlebarEnabled") }
@@ -304,26 +320,22 @@ final class Preferences {
         set { write(newValue.rawValue, "resizeWindowsModifiers") }
     }
 
-    // The grid values are bounded on read as well as on write, to the same ranges the
-    // Window Management pane offers. A value already stored out of range — typed before
-    // the fields clamped, or written with `defaults` — otherwise reached the layout as is.
-
     /// Columns to tile into, or 0 to derive the grid from the screen's proportions.
     var tileGridColumns: Int {
-        get { observed { min(max(0, int("tileGridColumns", default: 0)), 12) } }
-        set { write(min(max(0, newValue), 12), "tileGridColumns") }
+        get { observed { int("tileGridColumns", default: 0, in: Range.gridCount) } }
+        set { write(newValue.clamped(to: Range.gridCount), "tileGridColumns") }
     }
 
     /// Rows to tile into, or 0 to derive them.
     var tileGridRows: Int {
-        get { observed { min(max(0, int("tileGridRows", default: 0)), 12) } }
-        set { write(min(max(0, newValue), 12), "tileGridRows") }
+        get { observed { int("tileGridRows", default: 0, in: Range.gridCount) } }
+        set { write(newValue.clamped(to: Range.gridCount), "tileGridRows") }
     }
 
     /// Points left between tiled windows.
     var tileGridGap: Int {
-        get { observed { min(max(0, int("tileGridGap", default: 0)), 80) } }
-        set { write(min(max(0, newValue), 80), "tileGridGap") }
+        get { observed { int("tileGridGap", default: 0, in: Range.gridGap) } }
+        set { write(newValue.clamped(to: Range.gridGap), "tileGridGap") }
     }
 
     // MARK: Advanced
@@ -343,8 +355,8 @@ final class Preferences {
     /// Milliseconds the bubble lingers after the pointer leaves, so the user can move
     /// diagonally into it without it vanishing.
     var previewDeactivationDelay: Int {
-        get { observed { int("previewDeactivationDelay", default: 0) } }
-        set { write(newValue, "previewDeactivationDelay") }
+        get { observed { int("previewDeactivationDelay", default: 0, in: Range.delay) } }
+        set { write(newValue.clamped(to: Range.delay), "previewDeactivationDelay") }
     }
 
     var thumbnailQuality: ThumbnailQuality {
@@ -358,8 +370,8 @@ final class Preferences {
     }
 
     var refreshThumbnailsInterval: Double {
-        get { observed { double("refreshThumbnailsInterval", default: 1) } }
-        set { write(newValue, "refreshThumbnailsInterval") }
+        get { observed { double("refreshThumbnailsInterval", default: 1, in: Range.refreshInterval) } }
+        set { write(newValue.clamped(to: Range.refreshInterval), "refreshThumbnailsInterval") }
     }
 
     /// Hides the menu-bar icon.
@@ -404,7 +416,8 @@ final class Preferences {
         set { write(newValue.rawValue, "settingsHotKeyModifiers") }
     }
 
-    /// Cleared only by a fresh install, so the welcome window is shown exactly once.
+    /// Cleared only by a fresh install or a settings reset, after which the welcome window
+    /// is shown once more.
     var hasCompletedOnboarding: Bool {
         get { observed { bool("hasCompletedOnboarding", default: false) } }
         set { write(newValue, "hasCompletedOnboarding") }
@@ -442,12 +455,13 @@ final class Preferences {
         store.object(forKey: key) as? Bool ?? fallback
     }
 
-    private func int(_ key: String, default fallback: Int) -> Int {
-        store.object(forKey: key) as? Int ?? fallback
+    private func int(_ key: String, default fallback: Int, in range: ClosedRange<Int>) -> Int {
+        (store.object(forKey: key) as? Int ?? fallback).clamped(to: range)
     }
 
-    private func double(_ key: String, default fallback: Double) -> Double {
-        store.object(forKey: key) as? Double ?? fallback
+    private func double(_ key: String, default fallback: Double,
+                        in range: ClosedRange<Double>) -> Double {
+        (store.object(forKey: key) as? Double ?? fallback).clamped(to: range)
     }
 
     private func enumValue<T: RawRepresentable>(_ key: String, default fallback: T) -> T
@@ -463,5 +477,13 @@ final class Preferences {
         // Strip modifiers an older build exposed but could never observe. Otherwise a
         // saved Fn bit makes the entire exact-match shortcut permanently unreachable.
         return ModifierCombo(rawValue: raw).intersection(.userSelectableSet)
+    }
+}
+
+nonisolated extension Comparable {
+    /// NaN compares false with everything and comes out as the lower bound.
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        guard self >= range.lowerBound else { return range.lowerBound }
+        return self > range.upperBound ? range.upperBound : self
     }
 }

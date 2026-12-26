@@ -12,14 +12,13 @@ import Foundation
 /// only when the pointer is within a strip along the Dock's screen edge does the
 /// Accessibility query run at all.
 @MainActor
-final class DockWatcher: BubbleKeyboardHandling {
+final class DockWatcher: BubbleKeyboardHandling, AuthorizedService {
     private let panelController: PreviewPanelController
     private let windowManager: WindowManager
     private var monitor: Any?
     private let observers = NotificationObserverBag()
 
     private var activationTask: Task<Void, Never>?
-    private var pointerQueryTask: Task<Void, Never>?
     private var dismissalTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
@@ -64,11 +63,13 @@ final class DockWatcher: BubbleKeyboardHandling {
     /// screen can force a refresh instead of hit-testing against another monitor's Dock.
     private var dockScreen: NSScreen?
     private var dockEdge: DockEdge = .bottom
-    private var lastStripRefresh: Date = .distantPast
+    private var lastStripRefresh = -TimeInterval.infinity
 
-    private var lastTileQuery: Date = .distantPast
-    private var lastBubbleScroll: Date = .distantPast
-    private var isQuerying = false
+    private var lastTileQuery = -TimeInterval.infinity
+    private var lastBubbleScroll = -TimeInterval.infinity
+    private let tileQuery = SingleFlight()
+    private let geometryRefresh = SingleFlight()
+    private let navigator = SpaceNavigator()
 
     /// Re-checks the Dock while the pointer sits in the strip but no tile is under it.
     ///
@@ -103,7 +104,7 @@ final class DockWatcher: BubbleKeyboardHandling {
     /// activates its application, and the activation observer — which closes the bubble
     /// for any application coming forward — took the bubble down anyway. The setting
     /// therefore only ever worked for windows of the application that was already in front.
-    private var expectedActivation: (pid: pid_t, deadline: Date)?
+    private var expectedActivation: (pid: pid_t, deadline: TimeInterval)?
 
     init(panelController: PreviewPanelController, windowManager: WindowManager) {
         self.panelController = panelController
@@ -116,8 +117,9 @@ final class DockWatcher: BubbleKeyboardHandling {
         guard monitor == nil else { return }
         guard let installedMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved],
+            // Global monitors are always called on the main thread.
             handler: { [weak self] _ in
-                Task { @MainActor in self?.pointerMoved() }
+                MainActor.assumeIsolated { self?.pointerMoved() }
             }
         ) else {
             Log.dock.error("could not create global mouse monitor")
@@ -133,7 +135,9 @@ final class DockWatcher: BubbleKeyboardHandling {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.closeBubble()
-                await self?.refreshDockGeometry()
+                // One already in flight may have measured the old arrangement.
+                self?.geometryRefresh.cancel()
+                self?.refreshDockGeometry()
             }
         }
         observers.insert(screenObserver, center: .default)
@@ -203,15 +207,15 @@ final class DockWatcher: BubbleKeyboardHandling {
             self?.windowManager.publishInterface()
         }
 
-        Task { await refreshDockGeometry() }
+        refreshDockGeometry()
     }
 
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
-        pointerQueryTask?.cancel()
-        pointerQueryTask = nil
-        isQuerying = false
+        tileQuery.cancel()
+        geometryRefresh.cancel()
+        navigator.cancel()
         observers.removeAll()
         windowManager.keyboardTarget = nil
         windowManager.dockClickHandler = nil
@@ -232,16 +236,19 @@ final class DockWatcher: BubbleKeyboardHandling {
         }
         guard Permissions.shared.hasAccessibility else { return }
 
+        let mouse = NSEvent.mouseLocation
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { previousPointer = mouse }
+
         // The Dock's accessibility tree keeps reporting tiles at their usual positions
         // while Mission Control is presented, so without this the pointer dipping to the
         // bottom of the screen opens a preview bubble on top of Mission Control.
-        if MissionControlDetector.isActive {
+        if Self.needsMissionControlAnswer(pointer: mouse, dockStrip: dockStrip,
+                                          isBubbleVisible: panelController.isVisible),
+           MissionControlDetector.isActive {
             closeBubble()
             return
         }
-
-        let mouse = NSEvent.mouseLocation
-        defer { previousPointer = mouse }
 
         // Moving into the bubble itself must not dismiss it — that is how the user
         // reaches the previews.
@@ -270,11 +277,11 @@ final class DockWatcher: BubbleKeyboardHandling {
                 Self.isNearDockEdge(mouse, of: $0.frame, edge: dockEdge,
                                     thickness: dockThickness)
             } == true
-        if crossedScreens || reachingForDock || Date().timeIntervalSince(lastStripRefresh) > 5 {
+        if crossedScreens || reachingForDock || now - lastStripRefresh > 5 {
             // Still throttled, or a pointer sweeping along a screen boundary would queue
             // an Accessibility query on every event.
-            if Date().timeIntervalSince(lastStripRefresh) > 0.3 {
-                Task { await refreshDockGeometry() }
+            if now - lastStripRefresh > 0.3 {
+                refreshDockGeometry()
             }
         }
 
@@ -293,16 +300,12 @@ final class DockWatcher: BubbleKeyboardHandling {
         // Inside the strip: ask the Dock where its icons actually are. Throttled, and
         // never re-entrant, because with auto-hide the frames change continuously during
         // the reveal animation and each query costs real time.
-        guard !isQuerying, Date().timeIntervalSince(lastTileQuery) > 0.05 else { return }
-        lastTileQuery = Date()
-        isQuerying = true
+        guard !tileQuery.isRunning, now - lastTileQuery > 0.05 else { return }
+        lastTileQuery = now
 
-        pointerQueryTask = Task { [weak self] in
+        tileQuery.run { [weak self] in
             let tiles = await AXCore.shared.dockTiles()
-            guard let self else { return }
-            self.pointerQueryTask = nil
-            self.isQuerying = false
-            guard !Task.isCancelled, self.monitor != nil else { return }
+            guard let self, !Task.isCancelled else { return }
             self.tileSnapshot = tiles
             // Judged against where the pointer is *now*, not where it was when the query
             // began. The query takes real time, and events that arrived meanwhile have
@@ -316,6 +319,17 @@ final class DockWatcher: BubbleKeyboardHandling {
                   self.dockStrip.contains(current) else { return }
             self.evaluate(tiles: tiles, mouse: current)
         }
+    }
+
+    /// Whether this pointer event could open or keep a bubble, and so has to know about
+    /// Mission Control.
+    ///
+    /// Asking is a window-list round trip — 3 ms of CPU and 7 ms of blocked main thread,
+    /// measured — and asking for every movement anywhere on screen was much of what the
+    /// app cost while the user worked in other applications.
+    nonisolated static func needsMissionControlAnswer(pointer: CGPoint, dockStrip: CGRect,
+                                                      isBubbleVisible: Bool) -> Bool {
+        isBubbleVisible || dockStrip.contains(pointer)
     }
 
     /// True when the pointer is heading into the open bubble.
@@ -400,10 +414,24 @@ final class DockWatcher: BubbleKeyboardHandling {
     }
 
     private func tile(at appKitPoint: CGPoint, in tiles: [AXCore.DockTile]) -> AXCore.DockTile? {
-        tiles.first { tile in
-            guard tile.isApplication, tile.isRunning else { return false }
-            return ScreenGeometry.appKitRect(fromAccessibility: tile.frame).contains(appKitPoint)
-        }
+        Self.previewableTile(at: ScreenGeometry.accessibilityPoint(fromAppKit: appKitPoint),
+                             in: tiles,
+                             isRunning: { runningApplication(for: $0) != nil })
+    }
+
+    /// The application icon under a point, if there is a process whose windows it can show.
+    ///
+    /// The Dock's own running mark is not enough. It stays on while any helper of the
+    /// application survives, after the application itself has exited — measured on a cloud
+    /// client whose sync service outlives it. Counting down for such an icon ends in a
+    /// lookup that fails, over and over for as long as the pointer moves on it.
+    nonisolated static func previewableTile(
+        at point: CGPoint, in tiles: [AXCore.DockTile], isRunning: (URL) -> Bool
+    ) -> AXCore.DockTile? {
+        guard let hit = tiles.first(where: {
+            $0.isApplication && $0.isRunning && $0.frame.contains(point)
+        }), let url = hit.bundleURL, isRunning(url) else { return nil }
+        return hit
     }
 
     // MARK: - Dock click shortcuts
@@ -484,7 +512,7 @@ final class DockWatcher: BubbleKeyboardHandling {
         activationTask?.cancel()
         pendingTile = tile.bundleURL
 
-        let delay = Self.activationDelay(milliseconds: Preferences.shared.activationDelay)
+        let delay = Duration.milliseconds(Preferences.shared.activationDelay)
         activationTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
@@ -492,27 +520,14 @@ final class DockWatcher: BubbleKeyboardHandling {
         }
     }
 
-    /// The hover countdown for a stored activation delay, bounded to what the settings
-    /// field offers.
-    ///
-    /// The stored value is whatever was typed: the field's stepper is bounded but its text
-    /// is not, and `defaults write` bypasses both. Converted unbounded, a large value
-    /// overflowed the nanosecond multiplication — a trap, on the first hover, every launch.
-    nonisolated static func activationDelay(milliseconds: Int) -> Duration {
-        .milliseconds(min(max(0, milliseconds), 5000))
-    }
-
     private func openBubble(
         for tile: AXCore.DockTile,
         queryPurpose: WindowIndex.QueryPurpose = .interactivePreview
     ) async {
-        guard let bundleURL = tile.bundleURL else {
-            Log.dock.error("openBubble: \(tile.title, privacy: .public) has no bundle URL")
-            pendingTile = nil
-            return
-        }
-        guard let application = runningApplication(for: bundleURL) else {
-            Log.dock.error("openBubble: no running app for \(bundleURL.path, privacy: .public)")
+        guard let bundleURL = tile.bundleURL,
+              let application = runningApplication(for: bundleURL) else {
+            // It quit while the countdown ran.
+            Log.dock.debug("open \(tile.title, privacy: .public): no longer running")
             pendingTile = nil
             return
         }
@@ -535,11 +550,7 @@ final class DockWatcher: BubbleKeyboardHandling {
             return
         }
 
-        activeTile = tile
-        activeApplication = application
-        bubbleGeneration &+= 1
-
-        panelController.show(
+        let isShown = panelController.show(
             windows: windows,
             applicationName: tile.title,
             tileFrame: tile.frame,
@@ -563,8 +574,18 @@ final class DockWatcher: BubbleKeyboardHandling {
                 self?.closeBubble()
             }
         )
+        // Refused while a click waits for the panel to leave the screen. Recording the
+        // bubble as open regardless kept capturing for a panel nobody could see, and took
+        // the next hover on this icon for one that was already answered.
+        guard isShown else {
+            pendingTile = nil
+            return
+        }
 
+        activeTile = tile
+        activeApplication = application
         activeWindows = windows
+        bubbleGeneration &+= 1
         startThumbnailCapture(for: windows)
         startPeriodicRefresh(for: windows)
         startPresenceWatchdog()
@@ -622,8 +643,9 @@ final class DockWatcher: BubbleKeyboardHandling {
         // A flick sends a burst of events. Only the first is acted on, or one gesture
         // would fire a dozen times over — and the shared stamp also keeps the tail of an
         // upward flick from being read as a downward one.
-        guard deltaY != 0, Date().timeIntervalSince(lastBubbleScroll) > 0.5 else { return }
-        lastBubbleScroll = Date()
+        let now = ProcessInfo.processInfo.systemUptime
+        guard deltaY != 0, now - lastBubbleScroll > 0.5 else { return }
+        lastBubbleScroll = now
 
         // Whichever card the pointer is over — the model already tracks it for the hover
         // highlight, so no geometry has to be recomputed here.
@@ -657,7 +679,6 @@ final class DockWatcher: BubbleKeyboardHandling {
     /// Without the Space switch this silently does nothing for any off-Space window,
     /// because Accessibility cannot even see such a window to raise it — which is most
     /// of what this feature exists to show.
-
     private func select(_ window: WindowInfo) {
         // Where to go, resolved against the window server *now*.
         //
@@ -686,14 +707,15 @@ final class DockWatcher: BubbleKeyboardHandling {
             cancelDismissal()
             // The raise activates the window's application, and that activation must not
             // be read as the user moving on.
-            expectedActivation = (window.pid, Date().addingTimeInterval(1.5))
-            Task { @MainActor [weak self] in
-                await self?.raise(window)
-            }
+            expectedActivation = (window.pid, ProcessInfo.processInfo.systemUptime + 1.5)
+            navigator.raiseInPlace(window)
             return
         }
 
         cancelWork()
+        // Now, not when the trip ends: by then this may describe a bubble opened since.
+        clearActive()
+        navigator.cancel()
 
         // Tear the bubble down *before* touching Spaces, and wait for it to finish.
         //
@@ -703,317 +725,15 @@ final class DockWatcher: BubbleKeyboardHandling {
         // slides across with the desktop — the flash. Once the panel is genuinely off
         // screen there is nothing left to capture.
         panelController.hide { [weak self] in
-            Task { @MainActor in
-                if let activationTarget,
-                   await self?.switchDesktops(to: activationTarget.space,
-                                              windowID: activationTarget.windowID,
-                                              pid: window.pid) != true {
-                    // Activation may have made the application create an unplaced
-                    // replacement even though the Dock declined to follow. Never force
-                    // a quiet Space switch; clean up that exact failure shape instead.
-                    await self?.correctUnplacedSurface(pid: window.pid,
-                                                       expectedFrame: window.frame)
-                    self?.activeTile = nil
-                    self?.activeApplication = nil
-                    self?.activeWindows = []
-                    return
-                }
-                await self?.raise(window)
-                self?.activeTile = nil
-                self?.activeApplication = nil
-                self?.activeWindows = []
-                await self?.correctUnplacedSurface(pid: window.pid,
-                                                   expectedFrame: window.frame)
-            }
+            Task { @MainActor in self?.navigator.go(to: window, via: activationTarget) }
         }
-    }
-
-    /// Checks that selecting a preview did not leave the application showing a window
-    /// that belongs to no Space, and goes to where its real window lives if it did.
-    ///
-    /// A window the window server places on no Space is not composited into any desktop.
-    /// It is drawn over whichever desktop happens to be showing, Mission Control builds no
-    /// tile for it — so it cannot be selected there — and it disappears the moment the
-    /// user swipes to another desktop. That is exactly the shape of the reported failure:
-    /// an application whose window lives on desktop 4 appearing on desktop 3, unselectable
-    /// in Mission Control, and gone again after a swipe.
-    ///
-    /// Measured on Surge Dashboard, which retires its window and recreates it under a new
-    /// id, leaving the replacement unplaced. Nothing in the selection path can prevent an
-    /// application from doing that, so this checks the result instead of the intent.
-    ///
-    /// Runs once. Correcting a correction would be a loop, and the second reading is no
-    /// more trustworthy than the first.
-    private func correctUnplacedSurface(pid: pid_t, expectedFrame: CGRect) async {
-        // Let the application settle: it may still be putting its window up.
-        try? await Task.sleep(for: .milliseconds(350))
-
-        var unplacedSurface: CGS.RawWindow?
-
-        for entry in CGS.applicationWindows(pid: pid) {
-            guard entry.layer == 0, entry.isOnScreen else { continue }
-            let spaces = CGS.spaces(forWindow: entry.id)
-            // Menu-bar strips and other slivers are always unplaced and always on screen;
-            // they are not what the user clicked a preview to see. A separate legitimate
-            // window on this Space must not suppress a matching ghost.
-            guard spaces.isEmpty,
-                  entry.frame.width >= 200,
-                  entry.frame.height >= 200,
-                  CGS.framesDescribeSameSurface(entry.frame, expectedFrame)
-            else { continue }
-            if let existing = unplacedSurface,
-               existing.frame.width * existing.frame.height
-                    >= entry.frame.width * entry.frame.height { continue }
-            unplacedSurface = entry
-        }
-
-        guard let ghost = unplacedSurface else { return }
-        guard let target = CGS.activationTargetToReach(window: ghost.id, pid: pid) else {
-            return
-        }
-
-        guard await switchDesktops(to: target.space, windowID: target.windowID, pid: pid)
-        else { return }
-        _ = await AXCore.shared.raise(window: target.windowID, pid: pid,
-                                      fallbackActivate: false)
-    }
-
-    /// Crosses to another desktop the way the system itself would.
-    ///
-    /// Not via `CGSManagedDisplaySetCurrentSpace` when it can be helped. That call moves
-    /// the window server's compositing and bookkeeping but never tells the Dock, which
-    /// owns Spaces: after a quiet switch the Dock still believes the user is on the old
-    /// desktop, so Mission Control presents the old desktop's windows — with the newly
-    /// shown window visibly floating on screen yet absent from Mission Control's model
-    /// and impossible to select there. Measured directly: after quiet switches, Mission
-    /// Control's tile list stayed the old desktop's regardless of what was on screen.
-    ///
-    /// The route the Dock respects is its own activation follow-through: activating an
-    /// application whose main window lives on another Space makes the Dock itself perform
-    /// the full transition. So: make the clicked window the application's main window,
-    /// yield activation to it — the panel click made this process active, and since
-    /// macOS 14 activation is cooperative, the explicit yield is what entitles the target
-    /// to take over — and let the Dock drive. A failed follow (for example, when
-    /// activation follow is disabled by the user) is reported to the caller; silently
-    /// changing WindowServer state is not a safe fallback.
-    private func switchDesktops(to destination: CGS.SpaceID,
-                                windowID: CGWindowID,
-                                pid: pid_t) async -> Bool {
-        // Activation follow only fires when activating the application gives the Dock a
-        // reason to switch. An application that already has a window on a Space the user
-        // is looking at gives it none: the Dock treats the application as "present" and
-        // the activation merely raises that nearby window — measured on Sublime Text,
-        // four windows with one on the current desktop, where every click on an
-        // off-desktop card activated in place and went nowhere. For that topology, skip
-        // the doomed attempt (it fronts the wrong window during its 1.5 s wait) and go
-        // straight to the route that works regardless of topology.
-        if !hasWindowOnVisibleSpace(pid: pid) {
-            _ = await AXCore.shared.designateMain(window: windowID, pid: pid)
-            if let application = NSRunningApplication(processIdentifier: pid) {
-                // An application that is already active receives no activation event,
-                // and with no event the Dock has nothing to follow. Pulling activation
-                // back to this process first (best effort) makes the yield a real change.
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-                    NSApp.activate()
-                }
-                NSApp.yieldActivation(to: application)
-                application.activate()
-            }
-            await Self.awaitSpace(destination, timeout: .milliseconds(1500))
-            if CGS.isCurrent(space: destination) {
-                return true
-            }
-        }
-
-        // The desktop's own symbolic hotkey, posted with the hotkey temporarily
-        // enabled: the Dock performs the same native slide the activation follow gets,
-        // so a pinned application switches exactly as smoothly as an unpinned one.
-        if await switchViaDesktopHotKey(to: destination) {
-            return true
-        }
-
-        // Last resort — press the destination's button in Mission Control's Spaces Bar.
-        // Fully Dock-managed and always available, but Mission Control is visible for a
-        // moment, so it only runs when the hotkey route cannot serve (a desktop past 16,
-        // or the SPI going away).
-        return await switchViaMissionControl(to: destination)
-    }
-
-    /// Switches desktops through the system's "Switch to Desktop N" hotkey.
-    ///
-    /// The hotkey exists for every desktop whether or not the user has bound it; it is
-    /// enabled just long enough to post its own key combination and then restored, so a
-    /// user who keeps it disabled never sees it active. Unlike the Mission Control
-    /// arrow keys, a numbered desktop hotkey accepts posted events — measured on this
-    /// machine — and the Dock drives the full animated transition itself.
-    private func switchViaDesktopHotKey(to destination: CGS.SpaceID) async -> Bool {
-        guard let number = CGS.globalDesktopNumber(of: destination),
-              let hotKey = CGS.desktopHotKeyID(forGlobalDesktop: number),
-              let binding = CGS.symbolicHotKeyBinding(hotKey)
-        else { return false }
-
-        let wasEnabled = CGS.isSymbolicHotKeyEnabled(hotKey)
-        if !wasEnabled { CGS.setSymbolicHotKey(hotKey, enabled: true) }
-        defer { if !wasEnabled { CGS.setSymbolicHotKey(hotKey, enabled: false) } }
-
-        let down = CGEvent(keyboardEventSource: nil, virtualKey: binding.key, keyDown: true)
-        down?.flags = binding.flags
-        let up = CGEvent(keyboardEventSource: nil, virtualKey: binding.key, keyDown: false)
-        up?.flags = binding.flags
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
-
-        await Self.awaitSpace(destination, timeout: .milliseconds(1200))
-        return CGS.isCurrent(space: destination)
-    }
-
-    /// Whether the application owns a regular on-screen window on any Space the user is
-    /// currently looking at — the topology that defeats activation follow.
-    private func hasWindowOnVisibleSpace(pid: pid_t) -> Bool {
-        let visible = CGS.currentSpaces()
-        for window in CGS.applicationWindows(pid: pid) {
-            guard window.layer == 0, window.isOnScreen,
-                  window.frame.width >= 200, window.frame.height >= 200 else { continue }
-            if CGS.spaces(forWindow: window.id).contains(where: { visible.contains($0) }) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func switchViaMissionControl(to destination: CGS.SpaceID) async -> Bool {
-        guard let target = Self.desktopPosition(of: destination) else { return false }
-
-        let missionControl = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
-        _ = try? await NSWorkspace.shared.openApplication(
-            at: missionControl, configuration: NSWorkspace.OpenConfiguration())
-        var presented = false
-        for _ in 0..<30 {
-            try? await Task.sleep(for: .milliseconds(50))
-            if MissionControlDetector.isActive { presented = true; break }
-        }
-        guard presented else { return false }
-        // Let the entrance animation finish. A press during it nominally succeeds but
-        // the Dock treats it as "leave Mission Control", exiting back to the desktop it
-        // came from — measured: press returned success, Mission Control closed, and the
-        // desktop never changed. The earlier standalone tool waited two seconds and
-        // switched reliably; 600 ms is the shortest settle that held up in testing,
-        // with one retry for slow frames.
-        //
-        // 600 ms measured as still too early — the press succeeded yet exited back to
-        // the origin desktop. Two seconds is what the standalone tool that reliably
-        // switched used; the backdrop this is timed from appears at the *start* of the
-        // entrance animation, so most of this wait is the animation itself.
-        try? await Task.sleep(for: .milliseconds(2000))
-
-        let displayFrame = Self.displayFrame(forIdentifier: target.display)
-        for _ in 0..<2 {
-            let pressed = await AXCore.shared.pressMissionControlDesktopButton(
-                number: target.number, within: displayFrame)
-            if pressed {
-                await Self.awaitSpace(destination, timeout: .milliseconds(900))
-                if CGS.isCurrent(space: destination) { return true }
-            }
-            try? await Task.sleep(for: .milliseconds(300))
-        }
-
-        // Nothing landed. If Mission Control is somehow still up, toggle it away rather
-        // than stranding the user inside it.
-        if MissionControlDetector.isActive {
-            _ = try? await NSWorkspace.shared.openApplication(
-                at: missionControl, configuration: NSWorkspace.OpenConfiguration())
-        }
-        return CGS.isCurrent(space: destination)
-    }
-
-    /// The user-visible position of a Space: its display and per-display desktop number.
-    private static func desktopPosition(of space: CGS.SpaceID) -> (display: String, number: Int)? {
-        for display in CGS.managedDisplaySpaces() {
-            if let entry = display.spaces.first(where: { $0.id == space }), entry.type == 0 {
-                return (display.displayIdentifier, entry.number)
-            }
-        }
-        return nil
-    }
-
-    /// A display's frame in top-left-origin coordinates, resolved from the UUID string
-    /// the Space topology uses.
-    private static func displayFrame(forIdentifier identifier: String) -> CGRect? {
-        for screen in NSScreen.screens {
-            guard let number = screen.deviceDescription[
-                    NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-                  let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue()
-            else { continue }
-            if CFUUIDCreateString(nil, uuid) as String == identifier {
-                return ScreenGeometry.accessibilityRect(fromAppKit: screen.frame)
-            }
-        }
-        return nil
-    }
-
-    /// Polls until a Space is the one showing, or gives up.
-    ///
-    /// Bounded: if the switch does not take — it silently does not, for a Space on a
-    /// display that has since been unplugged — the click still has to do something rather
-    /// than hang on to the user's pointer.
-    private static func awaitSpace(_ space: CGS.SpaceID,
-                                   timeout: Duration = .milliseconds(1200)) async {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            guard !Task.isCancelled else { return }
-            if CGS.isCurrent(space: space) { return }
-            do {
-                try await Task.sleep(for: .milliseconds(20))
-            } catch {
-                return
-            }
-        }
-    }
-
-    private func raise(_ window: WindowInfo) async {
-        let raised = await AXCore.shared.raise(window: window.id, pid: window.pid,
-                                               fallbackActivate: false)
-        guard !raised else { return }
-        Log.dock.error("could not raise window \(window.id)")
-
-        // The clicked window could not be reached at all. Before falling back to a bare
-        // activation, go to a *real* window of the same application: activation is what
-        // some applications answer by putting a window on whichever desktop is showing —
-        // measured on Surge, whose dashboard lives on one desktop but appeared on the one
-        // being looked at, untouchable in Mission Control because the surface it conjured
-        // belongs to no Space. A placed sibling is something the user can actually be
-        // taken to.
-        //
-        // Largest first: the application's principal window, not a stray dialog.
-        let sibling = CGS.applicationWindows(pid: window.pid)
-            .filter { candidate in
-                candidate.id != window.id && candidate.layer == 0
-                    && candidate.frame.width >= 200 && candidate.frame.height >= 200
-                    && !CGS.spaces(forWindow: candidate.id).isEmpty
-            }
-            .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
-
-        if let sibling {
-            if let destination = CGS.spaceToReach(window: sibling.id) {
-                guard await switchDesktops(to: destination, windowID: sibling.id,
-                                           pid: window.pid) else { return }
-            }
-            if await AXCore.shared.raise(window: sibling.id, pid: window.pid,
-                                         fallbackActivate: false) {
-                return
-            }
-        }
-
-        // Nothing of this application is reachable as a window; bringing the process
-        // forward is all that is left.
-        _ = NSRunningApplication(processIdentifier: window.pid)?.activate()
     }
 
     /// Closes the bubble because another application came forward — unless it is the one
     /// a kept-open bubble has just raised a window of. See `expectedActivation`.
     private func applicationActivated(pid: pid_t?) {
         if let expected = expectedActivation, let pid,
-           expected.pid == pid, Date() < expected.deadline {
+           expected.pid == pid, ProcessInfo.processInfo.systemUptime < expected.deadline {
             return
         }
         closeBubble()
@@ -1129,7 +849,7 @@ final class DockWatcher: BubbleKeyboardHandling {
         refreshTask?.cancel()
         guard Preferences.shared.refreshThumbnailsEnabled else { return }
 
-        let interval = max(0.2, Preferences.shared.refreshThumbnailsInterval)
+        let interval = Preferences.shared.refreshThumbnailsInterval
         let width = panelController.thumbnailWidth
         let generation = bubbleGeneration
         refreshTask = Task { [weak self] in
@@ -1164,7 +884,7 @@ final class DockWatcher: BubbleKeyboardHandling {
         pendingTile = nil
         guard panelController.isVisible, dismissalTask == nil else { return }
 
-        let configured = Double(max(0, Preferences.shared.previewDeactivationDelay)) / 1000
+        let configured = Double(Preferences.shared.previewDeactivationDelay) / 1000
         dismissalTask = Task { [weak self] in
             // One run-loop hop minimum so a pointer travelling diagonally from the icon
             // into the bubble is seen first — but no artificial floor beyond that, or a
@@ -1217,6 +937,10 @@ final class DockWatcher: BubbleKeyboardHandling {
         presenceTask = nil
         cancelWork()
         panelController.hide()
+        clearActive()
+    }
+
+    private func clearActive() {
         activeTile = nil
         activeApplication = nil
         activeWindows = []
@@ -1254,9 +978,18 @@ final class DockWatcher: BubbleKeyboardHandling {
     /// tiles sit entirely off screen — measured here at exactly one Dock height below the
     /// bottom — so the pointer has to be tracked into the reveal area before any tile can
     /// ever be hit.
-    private func refreshDockGeometry() async {
-        let tiles = await AXCore.shared.dockTiles()
-        lastStripRefresh = Date()
+    private func refreshDockGeometry() {
+        guard !geometryRefresh.isRunning else { return }
+        // Stamped when asked rather than when answered, or a slow Dock is never throttled.
+        lastStripRefresh = ProcessInfo.processInfo.systemUptime
+        geometryRefresh.run { [weak self] in
+            let tiles = await AXCore.shared.dockTiles()
+            guard !Task.isCancelled else { return }
+            self?.applyDockGeometry(tiles)
+        }
+    }
+
+    private func applyDockGeometry(_ tiles: [AXCore.DockTile]) {
         guard !tiles.isEmpty else { return }
         tileSnapshot = tiles
 
@@ -1277,7 +1010,6 @@ final class DockWatcher: BubbleKeyboardHandling {
         // Spanning one Dock height outside the screen to two inside covers hidden,
         // revealed, and every frame of the animation between them.
         let screen = ScreenGeometry.screen(containing: CGPoint(x: strip.midX, y: strip.midY))
-            ?? NSScreen.main
         guard let bounds = screen?.frame else { return }
         dockScreen = screen
         dockThickness = dockEdge.isHorizontal ? strip.height : strip.width

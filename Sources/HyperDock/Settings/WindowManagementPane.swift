@@ -38,11 +38,13 @@ struct WindowManagementPane: View {
                 }
                 .onChange(of: preferences.snapOnDragToEdge) { _, _ in SystemTiling.apply() }
                 LabeledContent("Delay near the edge") {
-                    DecimalField(value: $preferences.snapDelayNearBorder, unit: "s")
+                    DecimalField(value: $preferences.snapDelayNearBorder,
+                                 range: Preferences.Range.snapDelay, unit: "s")
                 }
                 .disabled(!preferences.snapOnDragToEdge)
                 LabeledContent("Delay on the edge") {
-                    DecimalField(value: $preferences.snapDelayExactBorder, unit: "s")
+                    DecimalField(value: $preferences.snapDelayExactBorder,
+                                 range: Preferences.Range.snapDelay, unit: "s")
                 }
                 .disabled(!preferences.snapOnDragToEdge)
             } header: { Text("Snap to screen edges") } footer: {
@@ -105,7 +107,7 @@ struct WindowManagementPane: View {
                     }
                 }
                 LabeledContent("Gap between windows") {
-                    NumberField(value: $preferences.tileGridGap, range: 0...80, unit: "pt")
+                    NumberField(value: $preferences.tileGridGap, range: Preferences.Range.gridGap, unit: "pt")
                 }
             } header: { Text("Tile in a grid") } footer: {
                 Text("Fitting the screen picks the shape from its proportions — two windows side by side, four as 2×2, six as 3×2, eight as 4×2 — so a wide display gets a wide grid.")

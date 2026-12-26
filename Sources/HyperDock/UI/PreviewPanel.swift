@@ -120,7 +120,9 @@ final class PreviewPanelController {
     var onPresentationChange: (() -> Void)?
 
     /// Where the last layout put the bubble. `panel.frame` lags behind it while the panel
-    /// glides to a neighbouring icon, and the tap should aim at where it is going.
+    /// glides to a neighbouring icon, and input is aimed at where it is going. One answer for
+    /// the tap and for hover: when they differed, a scroll in between was swallowed by the
+    /// one and ignored by the other.
     private var layoutFrame: CGRect = .zero
 
     /// The area input aimed at the bubble lands in, in Accessibility (top-left origin)
@@ -167,7 +169,7 @@ final class PreviewPanelController {
     var isVisible: Bool { panel.isVisible }
 
     /// The bubble's frame in AppKit coordinates, for hover-intent tests.
-    var frame: CGRect { panel.frame }
+    var frame: CGRect { layoutFrame }
 
     /// The window the keyboard focus is on, if any.
     var focusedWindow: WindowInfo? { model.focusedWindow }
@@ -200,6 +202,8 @@ final class PreviewPanelController {
     ///
     /// - Parameters:
     ///   - tileFrame: the Dock icon's frame in Accessibility (top-left origin) space.
+    /// - Returns: whether the bubble is showing this content. False while a click waits for
+    ///   the panel to go away.
     func show(windows: [WindowInfo],
               applicationName: String,
               tileFrame: CGRect,
@@ -209,10 +213,10 @@ final class PreviewPanelController {
               onNewWindow: @escaping () -> Void,
               onMinimizeAll: @escaping () -> Void,
               onCloseAll: @escaping () -> Void,
-              onTileAll: @escaping () -> Void) {
+              onTileAll: @escaping () -> Void) -> Bool {
         // A click has committed to a Space switch that must happen only after this
         // all-Spaces panel is gone. Ignore transient reloads until that barrier drains.
-        guard let generation = visibilityState.beginShow() else { return }
+        guard let generation = visibilityState.beginShow() else { return false }
         applyTheme()
         model.update(windows: windows, applicationName: applicationName)
         model.edge = edge
@@ -235,10 +239,10 @@ final class PreviewPanelController {
             // A show can supersede a fade-out that is still in flight. Restore the
             // visible state immediately; the old completion is rejected by generation.
             panel.alphaValue = 1
-            panel.hasShadow = true
             panel.orderFrontRegardless()
         }
         onPresentationChange?()
+        return true
     }
 
     /// Fades the bubble out, then tears it down.
@@ -273,7 +277,7 @@ final class PreviewPanelController {
         }
 
         // No shadow during the fade, for the same reason as on the way in.
-        panel.hasShadow = false
+        suspendShadow()
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.09
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -354,8 +358,7 @@ final class PreviewPanelController {
     /// The last tile frame and edge are kept for exactly this.
     func removeWindow(_ id: CGWindowID) {
         guard model.windows.contains(where: { $0.id == id }) else { return }
-        model.windows.removeAll { $0.id == id }
-        model.thumbnails[id] = nil
+        model.remove(id)
 
         guard !model.windows.isEmpty else {
             hide()
@@ -384,7 +387,7 @@ final class PreviewPanelController {
 
     /// True when the pointer is inside the bubble, so it should stay open.
     func contains(screenPoint: CGPoint) -> Bool {
-        panel.isVisible && panel.frame.insetBy(dx: -4, dy: -4).contains(screenPoint)
+        panel.isVisible && layoutFrame.insetBy(dx: -4, dy: -4).contains(screenPoint)
     }
 
     // MARK: - Placement
@@ -433,18 +436,19 @@ final class PreviewPanelController {
             // Sliding to a neighbouring Dock icon: glide the whole bubble instead of
             // teleporting it, so the eye keeps track of it. The shadow is dropped for the
             // move because it cannot follow a resizing window smoothly.
-            panel.hasShadow = false
+            let suspension = suspendShadow()
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.13
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().setFrame(frame, display: true)
             } completionHandler: { [weak self] in
-                MainActor.assumeIsolated { self?.settleShadow() }
+                MainActor.assumeIsolated { self?.settleShadow(after: suspension) }
             }
         } else {
             // `display: false` while the panel is still hidden: forcing a synchronous
             // redraw here just draws a bubble nobody can see yet.
             panel.setFrame(frame, display: panel.isVisible)
+            if panel.isVisible { settleShadow(after: suspendShadow()) }
         }
 
         // Position the pointer in the bubble's own coordinates, flipped because SwiftUI
@@ -468,7 +472,7 @@ final class PreviewPanelController {
 
         guard Preferences.shared.popupAnimation != .none, !reduceMotion else {
             panel.alphaValue = 1
-            settleShadow()
+            settleShadow(after: suspendShadow())
             return
         }
 
@@ -477,7 +481,7 @@ final class PreviewPanelController {
         // the content scales pins a stale, full-size shadow behind a bubble that is still
         // growing — which is most of what read as "not smooth". Drop it for the duration
         // and reinstate it once the geometry has settled.
-        panel.hasShadow = false
+        let suspension = suspendShadow()
 
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.14
@@ -486,7 +490,7 @@ final class PreviewPanelController {
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.visibilityState.generation == generation else { return }
-                self.settleShadow()
+                self.settleShadow(after: suspension)
             }
         }
 
@@ -497,7 +501,20 @@ final class PreviewPanelController {
         }
     }
 
-    private func settleShadow() {
+    /// Counts animations that have taken the shadow away, so that only the last of them
+    /// brings it back. An earlier one finishing used to restore it under a bubble that was
+    /// by then fading out, or gliding somewhere else.
+    private var shadowSuspension: UInt = 0
+
+    @discardableResult
+    private func suspendShadow() -> UInt {
+        shadowSuspension &+= 1
+        panel.hasShadow = false
+        return shadowSuspension
+    }
+
+    private func settleShadow(after suspension: UInt) {
+        guard suspension == shadowSuspension else { return }
         panel.hasShadow = true
         panel.invalidateShadow()
     }

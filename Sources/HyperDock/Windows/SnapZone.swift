@@ -37,12 +37,11 @@ nonisolated enum SnapZone: Sendable, Equatable {
 
     /// The frame this zone occupies, in AppKit (bottom-left origin) coordinates.
     ///
-    /// Computed against `visibleFrame` rather than `frame` so the menu bar and, when it
+    /// `area` is the screen's `visibleFrame` rather than its `frame`, so the menu bar and, when it
     /// is not set to auto-hide, the Dock are excluded. Note that with auto-hide on,
     /// `visibleFrame` reserves nothing for the Dock — measured here as identical to
     /// `frame` — which is correct: a hidden Dock should not cost a window any space.
-    func frame(in screen: NSScreen) -> CGRect {
-        let area = screen.visibleFrame
+    func frame(in area: CGRect) -> CGRect {
         let halfWidth = area.width / 2
         let halfHeight = area.height / 2
 
@@ -73,12 +72,12 @@ nonisolated enum SnapZone: Sendable, Equatable {
         }
     }
 
-    /// The zone a pointer at `point` implies, or `nil` when it is not near an edge.
+    /// The zone a pointer at `point` implies on a screen whose full frame is `area`, or
+    /// `nil` when it is not near an edge.
     ///
     /// Corners take priority over edges, so dragging into the very corner quarters the
     /// window rather than halving it.
-    static func zone(forPointerAt point: CGPoint, in screen: NSScreen) -> SnapZone? {
-        let area = screen.frame
+    static func zone(forPointerAt point: CGPoint, in area: CGRect) -> SnapZone? {
         // The band has to be *hittable*. At 8 pt it measured as a target you had to land
         // inside almost exactly — 5 pt from the edge snapped, 10 pt did not — which is
         // most of why dragging to an edge felt like it did not work.

@@ -8,7 +8,7 @@ HyperDock 是 macOS 菜单栏代理（agent）应用：自身不出现在 Dock �
 
 | | |
 |---|---|
-| **版本** | 1.0.2 |
+| **版本** | 1.0.3 |
 | **平台** | macOS 26.0+，Apple Silicon（`arm64`） |
 | **Bundle ID** | `com.hyperdock.HyperDock` |
 | **界面语言** | 英语、简体中文 |
@@ -102,7 +102,7 @@ open /Applications/HyperDock.app
 
 生成 `dist/HyperDock.dmg`。若本机有 **Developer ID Application** 证书及公证凭据（`HyperDockNotary` 配置），脚本会额外签名并公证；否则产出适合本机使用的本地签名镜像。
 
-推送到 `main` 时，GitHub Actions 会构建并把同样的 DMG 发布到 [Releases](../../releases)。CI 产物通常是 **ad-hoc 签名**（runner 上一般没有 Developer ID）。从浏览器或 AirDrop 下载的 DMG 可能被 Gatekeeper 拦截（带有 quarantine 标记）。打开前可先清除：
+推送到 `main` 时，GitHub Actions 会先运行测试，通过后构建并把同样的 DMG 发布到 [Releases](../../releases)。CI 产物通常是 **ad-hoc 签名**（runner 上一般没有 Developer ID）。从浏览器或 AirDrop 下载的 DMG 可能被 Gatekeeper 拦截（带有 quarantine 标记）。打开前可先清除：
 
 ```bash
 xattr -d com.apple.quarantine /path/to/HyperDock.dmg
@@ -138,6 +138,8 @@ hyperdock/
 │   ├── build.sh                # 生成工程、构建、安装、签名
 │   ├── release.sh              # Release 构建 + DMG（可选公证）
 │   ├── setup-signing.sh        # 本地自签名，稳定 TCC
+│   ├── signing-lib.sh          # 签名与打包脚本共用
+│   ├── clean-install.sh        # 清除安装、授权与签名身份
 │   └── make-icon.swift         # 生成 AppIcon.iconset
 ├── Sources/HyperDock/
 │   ├── App/                    # 入口、状态栏
@@ -149,7 +151,7 @@ hyperdock/
 │   ├── UI/                     # 预览气泡、卡片、全尺寸预览
 │   ├── Windows/                # 吸附、网格、窗口索引与操作
 │   └── Resources/              # Info.plist、entitlements、图标、字符串
-└── Tests/HyperDockTests/       # 契约测试（生命周期、输入）
+└── Tests/HyperDockTests/       # 契约测试（输入、几何、导航、生命周期）
 ```
 
 Xcode 工程在每次构建时由 **XcodeGen 生成**。请勿提交 `HyperDock.xcodeproj/`、`.build/`、`dist/`（已在 `.gitignore` 中忽略）。
@@ -164,6 +166,10 @@ xcodegen generate
 
 # 推荐使用脚本构建
 ./scripts/build.sh
+
+# 运行测试；可与已安装的版本并存，不会改动其设置
+xcodebuild test -project HyperDock.xcodeproj -scheme HyperDock \
+  -derivedDataPath .build/DerivedData -only-testing:HyperDockTests
 
 # 生成后可用 Xcode 打开
 open HyperDock.xcodeproj
@@ -193,7 +199,7 @@ open HyperDock.xcodeproj
 
 ## 卸载
 
-1. 从菜单栏图标退出 HyperDock（或在设置中关闭登录启动）。
+1. 在设置中关闭登录启动，再从菜单栏图标退出 HyperDock。
 2. 删除应用：`rm -rf /Applications/HyperDock.app`
 3. 可选清理：
 
@@ -202,7 +208,7 @@ open HyperDock.xcodeproj
 defaults delete com.hyperdock.HyperDock 2>/dev/null || true
 ```
 
-若开启过「立即显示隐藏的 Dock」，请先关闭该选项再退出，以便恢复系统 Dock 默认值；也可在 **通用 → 重置所有设置…** 中一并还原。
+删除前请先从菜单正常退出 HyperDock：正常退出会还原它改动过的 Dock 与窗口平铺设置。若曾崩溃或被强制退出，请重新打开一次再退出，之后再删除偏好设置。
 
 ---
 
